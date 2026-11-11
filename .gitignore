@@ -1,0 +1,8 @@
+out/
+.venv/
+.venv311/
+__pycache__/
+.pytest_cache/
+*.pyc
+credentials.json
+google_credentials.json

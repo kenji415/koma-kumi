@@ -1,0 +1,562 @@
+"""カレンダー上の手動移動。上限は見ず、授業が成り立たなくなるものだけ止める。"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from pathlib import Path
+
+from openpyxl import load_workbook
+
+from koma.calendar_html import read_timetable
+from koma.model import Role, Survey
+from koma.ng_pairs import NgRules, alone_problem, employee_names, meet_problem
+from koma.student_attrs import attrs_payload
+
+_WEEKDAYS = "月火水木金土日"
+_MOVABLE = {"非常勤個別", "常勤個別"}
+
+
+def slot_facts(survey: Survey) -> dict:
+    """アンケートの時限コードと、校舎ごとのOL卓数。"""
+    students = {
+        student.name: {_slot_key(slot): code for slot, code in student.availability.items()}
+        for student in survey.students
+        if student.availability
+    }
+    teachers = {
+        teacher.name: {_slot_key(slot): code for slot, code in teacher.availability.items()}
+        for teacher in survey.teachers
+        if teacher.role == Role.PART_TIME and teacher.availability
+    }
+    campuses = {
+        *survey.course.online_desk_limits,
+        *(campus for teacher in survey.teachers for campus in teacher.duties),
+        *(campus for student in survey.students for campus in student.campuses),
+    }
+    teacher_kinds = {
+        teacher.name: "非常勤個別" if teacher.role == Role.PART_TIME else "常勤個別"
+        for teacher in survey.teachers
+    }
+    return {
+        "students": students,
+        "teachers": teachers,
+        "desks": dict(survey.course.online_desk_limits),
+        "campuses": sorted(campuses),
+        "roster": {
+            "teachers": sorted(teacher.name for teacher in survey.teachers),
+            "students": sorted(student.name for student in survey.students),
+            "teacherKinds": teacher_kinds,
+        },
+        "logins": [
+            {
+                "name": account.name,
+                "username": account.username,
+                "canEdit": account.can_edit,
+                "password": account.password,
+            }
+            for account in survey.logins
+        ],
+        "studentAttrs": attrs_payload(survey),
+        "ng": (survey.ng or NgRules()).to_payload()
+        if getattr(survey, "ng", None) is not None
+        else NgRules().to_payload(),
+        "employees": sorted(employee_names(survey.teachers)),
+    }
+
+
+def editor_may_change(survey: Survey, editor: dict | None) -> str:
+    """編集保存してよい相手なら空文字。だめなら理由。"""
+    if not survey.logins:
+        return ""
+    if not editor:
+        return "ログインしてください"
+    username = str(editor.get("username") or editor.get("name") or "").strip()
+    password = str(editor.get("password") or "")
+    for account in survey.logins:
+        if account.username == username and account.password == password:
+            if account.can_edit:
+                return ""
+            return "編集権限がありません"
+    return "ログイン情報が違います"
+
+
+def move_problem(
+    entries: list[dict],
+    lesson: dict,
+    day: date,
+    period: int,
+    *,
+    student_codes: dict[str, dict[str, int]],
+    teacher_codes: dict[str, dict[str, int]],
+    desks: dict[str, int],
+    ng: dict | None = None,
+    employees: list[str] | None = None,
+) -> str:
+    """動かせない理由。空なら動かしてよい。コマ数や連続、空きの上限は見ない。"""
+    if lesson.get("kind") not in _MOVABLE:
+        return "このコマは動かせません"
+    if lesson.get("date") == day.isoformat() and lesson.get("period") == period:
+        return ""
+    return _slot_problem(
+        entries,
+        lesson,
+        day,
+        period,
+        student_codes=student_codes,
+        teacher_codes=teacher_codes,
+        desks=desks,
+        ng=ng,
+        employees=employees,
+    )
+
+
+def swap_problem(
+    entries: list[dict],
+    left: dict,
+    right: dict,
+    *,
+    student_codes: dict[str, dict[str, int]],
+    teacher_codes: dict[str, dict[str, int]],
+    desks: dict[str, int],
+    ng: dict | None = None,
+    employees: list[str] | None = None,
+) -> str:
+    """2コマを入れ替えてよいか。相手が空ける時限は、入れ替え後の位置で見る。"""
+    if left is right:
+        return ""
+    if left.get("kind") not in _MOVABLE or right.get("kind") not in _MOVABLE:
+        return "このコマは動かせません"
+    picture: list[dict] = []
+    moved_left = dict(left)
+    moved_right = dict(right)
+    moved_left["date"] = right.get("date")
+    moved_left["period"] = right.get("period")
+    moved_right["date"] = left.get("date")
+    moved_right["period"] = left.get("period")
+    for row in entries:
+        if row is left:
+            picture.append(moved_left)
+        elif row is right:
+            picture.append(moved_right)
+        else:
+            picture.append(row)
+    first = _slot_problem(
+        picture,
+        moved_left,
+        date.fromisoformat(str(moved_left["date"])),
+        int(moved_left["period"]),
+        student_codes=student_codes,
+        teacher_codes=teacher_codes,
+        desks=desks,
+        ng=ng,
+        employees=employees,
+    )
+    if first:
+        return _named(left, first)
+    second = _slot_problem(
+        picture,
+        moved_right,
+        date.fromisoformat(str(moved_right["date"])),
+        int(moved_right["period"]),
+        student_codes=student_codes,
+        teacher_codes=teacher_codes,
+        desks=desks,
+        ng=ng,
+        employees=employees,
+    )
+    if second:
+        return _named(right, second)
+    return ""
+
+
+def apply_move(path: Path, survey: Survey, spec: dict) -> str:
+    """時間割の1コマを別の時限へ書き換える。問題があれば理由を返し、ファイルは変えない。"""
+    entries = read_timetable(path)
+    lesson = _find_entry(entries, spec)
+    if lesson is None:
+        return "その授業が見つかりません"
+    facts = slot_facts(survey)
+    destination = date.fromisoformat(spec["to"]["date"])
+    period = int(spec["to"]["period"])
+    reason = move_problem(
+        entries,
+        lesson,
+        destination,
+        period,
+        student_codes=facts["students"],
+        teacher_codes=facts["teachers"],
+        desks=facts["desks"],
+        ng=facts.get("ng"),
+        employees=facts.get("employees"),
+    )
+    if reason:
+        return reason
+    _rewrite_slot(path, spec, destination, period)
+    return ""
+
+
+def apply_swap(path: Path, survey: Survey, spec: dict) -> str:
+    """2コマの日付と時限を入れ替える。問題があればどちらも変えない。"""
+    entries = read_timetable(path)
+    left = _find_entry(entries, spec["left"])
+    right = _find_entry(entries, spec["right"])
+    if left is None or right is None:
+        return "その授業が見つかりません"
+    facts = slot_facts(survey)
+    reason = swap_problem(
+        entries,
+        left,
+        right,
+        student_codes=facts["students"],
+        teacher_codes=facts["teachers"],
+        desks=facts["desks"],
+        ng=facts.get("ng"),
+        employees=facts.get("employees"),
+    )
+    if reason:
+        return reason
+    left_day = date.fromisoformat(left["date"])
+    left_period = int(left["period"])
+    _rewrite_many(
+        path,
+        [
+            (spec["left"], date.fromisoformat(right["date"]), int(right["period"])),
+            (spec["right"], left_day, left_period),
+        ],
+    )
+    return ""
+
+
+def apply_delete(path: Path, spec: dict) -> str:
+    """個別授業の1行を消す。集団と公休は消さない。"""
+    entries = read_timetable(path)
+    lesson = _find_entry(entries, spec)
+    if lesson is None:
+        return "その授業が見つかりません"
+    if lesson.get("kind") not in _MOVABLE:
+        return "このコマは削除できません"
+    _delete_row(path, spec)
+    return ""
+
+
+def apply_add(path: Path, survey: Survey, spec: dict) -> str:
+    """空き時限に個別授業を1行追加する。"""
+    try:
+        day = date.fromisoformat(str(spec.get("date") or ""))
+        period = int(spec.get("period"))
+    except (TypeError, ValueError):
+        return "日付か時限が不正です"
+    teacher = str(spec.get("teacher") or "").strip()
+    student = str(spec.get("student") or "").strip()
+    subject = str(spec.get("subject") or "").strip()
+    mode = str(spec.get("mode") or "").strip()
+    campus = str(spec.get("campus") or "").strip()
+    kind = str(spec.get("kind") or "").strip()
+    if not teacher or not student or not subject:
+        return "講師・生徒・科目を入れてください"
+    if mode not in {"対面", "オンライン"}:
+        return "形態は対面かオンラインです"
+    if kind not in _MOVABLE:
+        by_name = {
+            teacher_row.name: "非常勤個別" if teacher_row.role == Role.PART_TIME else "常勤個別"
+            for teacher_row in survey.teachers
+        }
+        kind = by_name.get(teacher, "常勤個別")
+    lesson = {
+        "kind": kind,
+        "teacher": teacher,
+        "student": student,
+        "subject": subject,
+        "mode": mode,
+        "campus": campus,
+        "date": day.isoformat(),
+        "period": period,
+    }
+    entries = read_timetable(path)
+    facts = slot_facts(survey)
+    reason = _slot_problem(
+        entries,
+        lesson,
+        day,
+        period,
+        student_codes=facts["students"],
+        teacher_codes=facts["teachers"],
+        desks=facts["desks"],
+        ng=facts.get("ng"),
+        employees=facts.get("employees"),
+    )
+    if reason:
+        return reason
+    _append_row(path, lesson, day, period)
+    return ""
+
+
+def apply_change(path: Path, survey: Survey, spec: dict) -> str:
+    """同じ時限のまま、科目・形態・校舎を書き換える。"""
+    entries = read_timetable(path)
+    lesson = _find_entry(entries, spec)
+    if lesson is None:
+        return "その授業が見つかりません"
+    if lesson.get("kind") not in _MOVABLE:
+        return "このコマは変更できません"
+    wanted = spec.get("set") or {}
+    subject = str(wanted.get("subject") if "subject" in wanted else lesson.get("subject") or "").strip()
+    mode = str(wanted.get("mode") if "mode" in wanted else lesson.get("mode") or "").strip()
+    campus = str(wanted.get("campus") if "campus" in wanted else lesson.get("campus") or "").strip()
+    if not subject:
+        return "科目が空です"
+    if mode not in {"対面", "オンライン"}:
+        return "形態は対面かオンラインです"
+    if subject == lesson.get("subject") and mode == lesson.get("mode") and campus == (lesson.get("campus") or ""):
+        return ""
+    backup = (lesson.get("subject") or "", lesson.get("mode") or "", lesson.get("campus") or "")
+    lesson["subject"] = subject
+    lesson["mode"] = mode
+    lesson["campus"] = campus
+    facts = slot_facts(survey)
+    day = date.fromisoformat(lesson["date"])
+    period = int(lesson["period"])
+    reason = _slot_problem(
+        entries,
+        lesson,
+        day,
+        period,
+        student_codes=facts["students"],
+        teacher_codes=facts["teachers"],
+        desks=facts["desks"],
+        ng=facts.get("ng"),
+        employees=facts.get("employees"),
+    )
+    if reason:
+        lesson["subject"], lesson["mode"], lesson["campus"] = backup
+        return reason
+    _rewrite_props(path, spec, subject=subject, mode=mode, campus=campus)
+    return ""
+
+
+def _slot_problem(
+    entries: list[dict],
+    lesson: dict,
+    day: date,
+    period: int,
+    *,
+    student_codes: dict[str, dict[str, int]],
+    teacher_codes: dict[str, dict[str, int]],
+    desks: dict[str, int],
+    ng: dict | None = None,
+    employees: list[str] | None = None,
+) -> str:
+    if lesson.get("kind") not in _MOVABLE:
+        return "このコマは動かせません"
+    student = lesson.get("student") or ""
+    teacher = lesson.get("teacher") or ""
+    student_code = _code(student_codes, student, day, period)
+    if student and student_code == 0:
+        return "その時限は✕です"
+    if lesson.get("mode") == "対面" and student_code == 2:
+        return "その時限はオンラインのみです"
+    if _code(teacher_codes, teacher, day, period) == 0:
+        return "講師はその時限に出勤できません"
+    if any(row.get("kind") == "公休" and row.get("teacher") == teacher and row.get("date") == day.isoformat() for row in entries):
+        return "講師の公休です"
+    for row in entries:
+        if row is lesson or not row.get("period"):
+            continue
+        if row.get("date") != day.isoformat() or int(row.get("period")) != period:
+            continue
+        if row.get("teacher") == teacher:
+            return "講師の別の授業と重なります"
+        if student and row.get("student") == student:
+            return "生徒の別の授業と重なります"
+    campus = lesson.get("campus") or ""
+    if _travel_clash(entries, lesson, "student", student, day, period, campus):
+        return "隣のコマと校舎が違うので、移動の1コマがありません"
+    if _travel_clash(entries, lesson, "teacher", teacher, day, period, campus):
+        return "隣のコマと校舎が違うので、移動の1コマがありません"
+    if lesson.get("mode") == "オンライン" and campus in desks:
+        names = _online_teachers(entries, lesson, day, period, campus)
+        names.add(teacher)
+        if len(names) > desks[campus]:
+            return "OL卓が埋まっています"
+    rules = NgRules.from_payload(ng)
+    meet = meet_problem(entries, lesson, day, period, rules)
+    if meet:
+        return meet
+    alone = alone_problem(entries, lesson, day, period, rules, set(employees or ()))
+    if alone:
+        return alone
+    return ""
+
+
+def _named(lesson: dict, reason: str) -> str:
+    student = lesson.get("student") or ""
+    if not student:
+        return reason
+    return student + ": " + reason
+
+
+def _slot_key(slot) -> str:
+    return f"{slot.day.isoformat()}|{slot.period}"
+
+
+def _code(table: dict[str, dict[str, int]], name: str, day: date, period: int):
+    return table.get(name, {}).get(f"{day.isoformat()}|{period}")
+
+
+def _travel_clash(
+    entries: list[dict],
+    lesson: dict,
+    field: str,
+    person: str,
+    day: date,
+    period: int,
+    campus: str,
+) -> bool:
+    if not person or not campus:
+        return False
+    iso = day.isoformat()
+    for row in entries:
+        if row is lesson or row.get("kind") == "公休" or not row.get("period"):
+            continue
+        if row.get(field) != person or row.get("date") != iso:
+            continue
+        other = row.get("campus") or ""
+        if not other or other == campus:
+            continue
+        if abs(int(row["period"]) - period) == 1:
+            return True
+    return False
+
+
+def _online_teachers(entries: list[dict], lesson: dict, day: date, period: int, campus: str) -> set[str]:
+    names: set[str] = set()
+    iso = day.isoformat()
+    for row in entries:
+        if row is lesson or row.get("mode") != "オンライン" or row.get("campus") != campus:
+            continue
+        if row.get("date") == iso and row.get("period") == period and row.get("teacher"):
+            names.add(row["teacher"])
+    return names
+
+
+def _find_entry(entries: list[dict], spec: dict) -> dict | None:
+    source = spec["from"]
+    for row in entries:
+        if row.get("kind") != spec.get("kind"):
+            continue
+        if row.get("teacher") != spec.get("teacher") or row.get("student") != spec.get("student"):
+            continue
+        if row.get("subject") != spec.get("subject") or row.get("mode") != spec.get("mode"):
+            continue
+        if row.get("date") == source["date"] and row.get("period") == int(source["period"]):
+            return row
+    return None
+
+
+def _rewrite_slot(path: Path, spec: dict, day: date, period: int) -> None:
+    _rewrite_many(path, [(spec, day, period)])
+
+
+def _rewrite_many(path: Path, changes: list[tuple[dict, date, int]]) -> None:
+    book = load_workbook(path)
+    sheet = book.active
+    header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
+    index = {name: pos + 1 for pos, name in enumerate(header)}
+    for spec, day, period in changes:
+        source = spec["from"]
+        for row in range(2, sheet.max_row + 1):
+            if not _row_matches(sheet, index, row, spec, source):
+                continue
+            sheet.cell(row, index["日付"]).value = day
+            sheet.cell(row, index["曜日"]).value = _WEEKDAYS[day.weekday()]
+            sheet.cell(row, index["時限"]).value = period
+            break
+    book.save(path)
+    book.close()
+
+
+def _rewrite_props(path: Path, spec: dict, *, subject: str, mode: str, campus: str) -> None:
+    book = load_workbook(path)
+    sheet = book.active
+    header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
+    index = {name: pos + 1 for pos, name in enumerate(header)}
+    source = spec["from"]
+    for row in range(2, sheet.max_row + 1):
+        if not _row_matches(sheet, index, row, spec, source):
+            continue
+        sheet.cell(row, index["科目"]).value = subject
+        sheet.cell(row, index["形態"]).value = mode
+        sheet.cell(row, index["校舎"]).value = campus
+        break
+    book.save(path)
+    book.close()
+
+
+def _delete_row(path: Path, spec: dict) -> None:
+    book = load_workbook(path)
+    sheet = book.active
+    header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
+    index = {name: pos + 1 for pos, name in enumerate(header)}
+    source = spec["from"]
+    for row in range(2, sheet.max_row + 1):
+        if not _row_matches(sheet, index, row, spec, source):
+            continue
+        sheet.delete_rows(row)
+        book.save(path)
+        book.close()
+        return
+    book.close()
+
+
+def _append_row(path: Path, lesson: dict, day: date, period: int) -> None:
+    book = load_workbook(path)
+    sheet = book.active
+    header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
+    index = {name: pos + 1 for pos, name in enumerate(header)}
+    row = sheet.max_row + 1
+    values = {
+        "区分": lesson.get("kind") or "",
+        "講師": lesson.get("teacher") or "",
+        "日付": day,
+        "曜日": _WEEKDAYS[day.weekday()],
+        "時限": period,
+        "生徒": lesson.get("student") or "",
+        "科目": lesson.get("subject") or "",
+        "形態": lesson.get("mode") or "",
+        "校舎": lesson.get("campus") or "",
+    }
+    for name, value in values.items():
+        if name in index:
+            sheet.cell(row, index[name]).value = value
+    book.save(path)
+    book.close()
+
+
+def _row_matches(sheet, index: dict[str, int], row: int, spec: dict, source: dict) -> bool:
+    if _text(sheet.cell(row, index["区分"]).value) != spec.get("kind"):
+        return False
+    if _text(sheet.cell(row, index["講師"]).value) != spec.get("teacher"):
+        return False
+    if _text(sheet.cell(row, index["生徒"]).value) != spec.get("student"):
+        return False
+    if _text(sheet.cell(row, index["科目"]).value) != spec.get("subject"):
+        return False
+    if _text(sheet.cell(row, index["形態"]).value) != spec.get("mode"):
+        return False
+    current = sheet.cell(row, index["日付"]).value
+    if isinstance(current, datetime):
+        current_day = current.date()
+    elif isinstance(current, date):
+        current_day = current
+    elif isinstance(current, str) and current.strip():
+        current_day = date.fromisoformat(current.strip()[:10])
+    else:
+        return False
+    current_period = sheet.cell(row, index["時限"]).value
+    return current_day == date.fromisoformat(source["date"]) and int(current_period) == int(source["period"])
+
+
+def _text(value) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
