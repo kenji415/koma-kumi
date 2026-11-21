@@ -11,6 +11,7 @@ class Role(str, Enum):
     EMPLOYEE = "社員"
     PRINCIPAL = "校長"
     PART_TIME = "非常勤"
+    MANAGER = "管理"
 
 
 class Mode(str, Enum):
@@ -144,6 +145,7 @@ class Teacher:
     preferred_periods: frozenset[int] = frozenset()
     max_gap_between: int | None = None
     max_wait_total: int | None = None
+    gender: str = ""  # 男 / 女 / 空
 
     @property
     def work_campuses(self) -> tuple[str, ...]:
@@ -161,6 +163,24 @@ class Contract:
     face_status: FaceStatus
     campus: str | None
     campus_candidates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PreferredConsecutive:
+    """連続希望科目。指定科目どうしが隣に並ぶ弱い希望。campus 空なら校舎は問わない。"""
+
+    campus: str
+    subjects: frozenset[str]
+
+    def to_dict(self) -> dict:
+        return {"campus": self.campus, "subjects": sorted(self.subjects)}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> PreferredConsecutive:
+        return cls(
+            campus=str(data.get("campus") or ""),
+            subjects=frozenset(data.get("subjects") or ()),
+        )
 
 
 @dataclass(frozen=True)
@@ -182,6 +202,13 @@ class StudentLimits:
     preferred_periods: frozenset[int] = frozenset()
     must_placements: tuple[MustPlacement, ...] = ()
     window_requests: tuple[WindowRequest, ...] = ()
+    mode_preference: str = ""  # face / online / mix / 空欄
+    study_gap_min: int | None = None
+    study_gap_max: int | None = None
+    steady_period_min: int | None = None
+    steady_period_max: int | None = None
+    preferred_consecutive: tuple[PreferredConsecutive, ...] = ()
+    allow_shift: bool = False  # 前後倒しあり → 最大3コマ不足を許容し競合時は優先度下げ
 
     def to_dict(self) -> dict:
         return {
@@ -200,6 +227,13 @@ class StudentLimits:
             "preferred_periods": sorted(self.preferred_periods),
             "must_placements": [item.to_dict() for item in self.must_placements],
             "window_requests": [item.to_dict() for item in self.window_requests],
+            "mode_preference": self.mode_preference,
+            "study_gap_min": self.study_gap_min,
+            "study_gap_max": self.study_gap_max,
+            "steady_period_min": self.steady_period_min,
+            "steady_period_max": self.steady_period_max,
+            "preferred_consecutive": [item.to_dict() for item in self.preferred_consecutive],
+            "allow_shift": self.allow_shift,
         }
 
     @classmethod
@@ -221,6 +255,16 @@ class StudentLimits:
             preferred_periods=frozenset(data.get("preferred_periods") or ()),
             must_placements=tuple(MustPlacement.from_dict(item) for item in data.get("must_placements") or ()),
             window_requests=tuple(WindowRequest.from_dict(item) for item in data.get("window_requests") or ()),
+            mode_preference=str(data.get("mode_preference") or ""),
+            study_gap_min=data.get("study_gap_min"),
+            study_gap_max=data.get("study_gap_max"),
+            steady_period_min=data.get("steady_period_min"),
+            steady_period_max=data.get("steady_period_max"),
+            preferred_consecutive=tuple(
+                PreferredConsecutive.from_dict(item)
+                for item in data.get("preferred_consecutive") or ()
+            ),
+            allow_shift=bool(data.get("allow_shift")),
         )
 
 
@@ -235,6 +279,18 @@ class Student:
     limits: StudentLimits = field(default_factory=StudentLimits)
     attrs_complete: bool = False
     deadline_strength: str = ""
+    attr_notes: str = ""
+    # 生徒属性「二人きり対面NG」で選んだ講師名
+    alone_ng_teachers: tuple[str, ...] = ()
+    gender: str = ""  # 男 / 女 / 空（生徒属性「男女」）
+    # 科目 → 生徒属性「現状の担当講師」（と複数担当）で認めた講師名
+    assigned_teachers: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # アンケートが担当外講師を指名している（確認用・青字）
+    outside_teacher_request: bool = False
+    # [{subject, surveyTeacher, usualTeachers}]
+    outside_nominations: list[dict] = field(default_factory=list)
+    # 属性フォーム表示用（空文字＝シート未入力。内部 limits のデフォルトとは別）
+    attr_form: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -252,12 +308,19 @@ class GroupSession:
 
 @dataclass(frozen=True)
 class LoginAccount:
-    """カレンダーログイン。can_edit が真なら編集・移動・削除ができる。"""
+    """カレンダーログイン。
+
+    can_edit が真ならコマの移動・追加・削除ができる。
+    can_view_all が真なら全講師・全生徒を見られる。
+    can_save_attrs が真ならどの生徒の属性も保存できる。
+    """
 
     name: str
     username: str
     can_edit: bool
     password: str = ""
+    can_view_all: bool = False
+    can_save_attrs: bool = False
 
 
 @dataclass

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
+from koma.load_survey import normalize_name
 from koma.model import Mode, Role, Student, Survey
 
 _COLUMNS = ("区分", "講師", "日付", "時限", "生徒", "科目", "形態", "校舎")
@@ -27,7 +28,7 @@ def read_timetable(path: Path) -> list[dict]:
         for row in rows:
             if row is None or all(cell is None or cell == "" for cell in row):
                 continue
-            teacher = _text(_at(row, index["講師"]))
+            teacher = normalize_name(_text(_at(row, index["講師"])))
             day = _date(_at(row, index["日付"]))
             if not teacher or day is None:
                 continue
@@ -37,7 +38,7 @@ def read_timetable(path: Path) -> list[dict]:
                     "teacher": teacher,
                     "date": day.isoformat(),
                     "period": _period(_at(row, index["時限"])),
-                    "student": _text(_at(row, index["生徒"])),
+                    "student": normalize_name(_text(_at(row, index["生徒"]))),
                     "subject": _text(_at(row, index["科目"])),
                     "mode": _text(_at(row, index["形態"])),
                     "campus": _text(_at(row, index["校舎"])),
@@ -46,6 +47,36 @@ def read_timetable(path: Path) -> list[dict]:
         return entries
     finally:
         book.close()
+
+
+def _compact_person(name: str) -> str:
+    return normalize_name(name or "").replace(" ", "")
+
+
+def align_entry_names(entries: list[dict], facts: dict | None) -> None:
+    """時間割の氏名をアンケート側の表記へ寄せる（空白有無の食い違いを解消）。"""
+    extra = facts or {}
+    roster = extra.get("roster") or {}
+    canon: dict[str, str] = {}
+    for group in (
+        roster.get("students") or (),
+        roster.get("teachers") or (),
+        (extra.get("studentAttrs") or {}).keys(),
+        (extra.get("assignedTeachers") or {}).keys(),
+        (extra.get("students") or {}).keys(),
+    ):
+        for name in group:
+            key = _compact_person(str(name))
+            if key and key not in canon:
+                canon[key] = normalize_name(str(name))
+    for entry in entries:
+        for field in ("student", "teacher"):
+            raw = entry.get(field) or ""
+            if not raw:
+                continue
+            matched = canon.get(_compact_person(raw))
+            if matched:
+                entry[field] = matched
 
 
 def closed_marks(survey: Survey) -> dict[str, dict[str, list[str]]]:
@@ -95,10 +126,86 @@ def request_lines(students: list[Student]) -> dict[str, list[dict]]:
     return by_student
 
 
+def student_group_requests(sessions) -> dict[str, dict[str, list[str]]]:
+    """生徒ごとの集団・少人数申し込み（種別→まとめたタイトル一覧）。"""
+    by_student: dict[str, dict[str, list[str]]] = {}
+    for session in sessions or ():
+        bucket = _group_kind_bucket(getattr(session, "kind", "") or "")
+        title = str(getattr(session, "title", "") or "").strip()
+        if not title:
+            continue
+        for student in getattr(session, "students", ()) or ():
+            name = str(student or "").strip()
+            if not name:
+                continue
+            titles = by_student.setdefault(name, {"集団": [], "少人数": []})
+            titles[bucket].append(title)
+    return {
+        name: {
+            "集団": compact_group_titles(titles["集団"]),
+            "少人数": compact_group_titles(titles["少人数"]),
+        }
+        for name, titles in by_student.items()
+    }
+
+
+def compact_group_titles(titles: list[str]) -> list[str]:
+    """同じ見出しの丸数字をまとめる。例: 6年社会応用➀② / 6年算数基礎②④。"""
+    from koma.load_survey import _CIRCLED_DIGITS
+
+    bases: dict[str, list[str]] = {}
+    order: list[str] = []
+    plain: list[str] = []
+    for raw in titles or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        base, digit = _group_title_parts(text, _CIRCLED_DIGITS)
+        if not digit:
+            if text not in plain:
+                plain.append(text)
+            continue
+        if base not in bases:
+            bases[base] = []
+            order.append(base)
+        if digit not in bases[base]:
+            bases[base].append(digit)
+    out = [
+        base
+        + "".join(
+            sorted(bases[base], key=lambda d: int(_CIRCLED_DIGITS[ord(d)]))
+        )
+        for base in order
+    ]
+    out.extend(plain)
+    return out
+
+
+def _group_title_parts(title: str, circled: dict) -> tuple[str, str]:
+    text = str(title or "").strip()
+    if text and ord(text[-1]) in circled:
+        return text[:-1].rstrip(), text[-1]
+    return text, ""
+
+
+def _group_kind_bucket(kind: str) -> str:
+    text = str(kind or "").strip()
+    if "少人数" in text and "集団" not in text:
+        return "少人数"
+    if text.startswith("少") and "集団" not in text:
+        return "少人数"
+    return "集団"
+
+
 def _subject_rank(subject: str) -> tuple[int, str]:
     if subject in _SUBJECT_ORDER:
         return (_SUBJECT_ORDER.index(subject), subject)
     return (len(_SUBJECT_ORDER), subject)
+
+
+def group_kind_map(survey: Survey) -> dict[str, str]:
+    """集団・少人数のタイトルから種別（集団/少人数）への対応。"""
+    return {session.title: session.kind for session in survey.group_sessions}
 
 
 def write_calendar(
@@ -108,13 +215,22 @@ def write_calendar(
     requests: dict | None = None,
     facts: dict | None = None,
     plan: str = "",
+    group_kinds: dict[str, str] | None = None,
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     merged = dict(facts or {})
     if plan:
         merged["plan"] = plan
+    entries = read_timetable(timetable)
+    align_entry_names(entries, merged)
+    if group_kinds:
+        for entry in entries:
+            title = entry.get("subject") or ""
+            kind = group_kinds.get(title)
+            if kind:
+                entry["kind"] = kind
     destination.write_text(
-        render_calendar(read_timetable(timetable), closed, requests, merged),
+        render_calendar(entries, closed, requests, merged),
         encoding="utf-8",
     )
 
@@ -135,11 +251,25 @@ def render_calendar(
         "campuses": extra.get("campuses", []),
         "roster": extra.get("roster")
         or {"teachers": [], "students": [], "teacherKinds": {}},
+        "assignedTeachers": extra.get("assignedTeachers") or {},
+        "teacherMeta": extra.get("teacherMeta") or {},
+        "outsideTeacherStudents": extra.get("outsideTeacherStudents") or [],
+        "outsideNominations": extra.get("outsideNominations") or {},
+        "surveyPendingStudents": extra.get("surveyPendingStudents") or [],
+        "surveyPendingTeachers": extra.get("surveyPendingTeachers") or [],
+        "studentMessages": extra.get("studentMessages") or {},
         "studentAttrs": extra.get("studentAttrs") or {},
         "ng": extra.get("ng") or {"alone": [], "meet": []},
         "employees": extra.get("employees") or [],
+        "employeeHolidayCount": int(extra.get("employeeHolidayCount") or 0),
+        "groupRequests": extra.get("groupRequests") or {},
+        "studentGroupRequests": extra.get("studentGroupRequests") or {},
+        "studentGenders": extra.get("studentGenders") or {},
         "plan": extra.get("plan", ""),
         "logins": extra.get("logins", []),
+        "courseName": extra.get("courseName") or "講習",
+        "courseStart": extra.get("courseStart") or "",
+        "courseEnd": extra.get("courseEnd") or "",
     }
     text = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
     return _PAGE.replace("__DATA__", text)
@@ -178,7 +308,7 @@ _PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>夏期講習カレンダー</title>
+<title>講習カレンダー</title>
 <style>
   :root {
     color-scheme: light;
@@ -260,10 +390,39 @@ _PAGE = """<!DOCTYPE html>
   .person:hover { background: #f3f1ec; }
   .person .nameblock { display: flex; flex-direction: column; min-width: 0; }
   .person .subjects { font-size: 11px; color: var(--muted); }
-  .person .count { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .person .counts { display: inline-flex; align-items: baseline; gap: 4px; font-variant-numeric: tabular-nums; }
+  .person .count { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .person .short-count { color: #c62828; font-weight: 700; }
+  .person .short-count-soft { color: var(--muted); font-weight: 600; }
   .person.on .count, .person.on .subjects { color: #d7e4de; }
-  .person.attr-pending .name { color: #b0aaa0; font-weight: 600; }
-  .person.on.attr-pending .name { color: #d9d2c6; }
+  .person.on .short-count { color: #ffcdd2; }
+  .person.on .short-count-soft { color: #d7e4de; }
+  .person.survey-pending .name { color: #9e9e9e; font-weight: 600; }
+  .person.on.survey-pending .name { color: #cfcfcf; }
+  .person.teacher-survey-pending .name { color: #9e9e9e; font-weight: 600; }
+  .person.on.teacher-survey-pending .name { color: #cfcfcf; }
+  .person.outside-teacher .name { color: #1565c0; font-weight: 700; }
+  .person.on.outside-teacher .name { color: #90caf9; }
+  /* 属性未完了を赤字（－コマ数の赤字と役割分担） */
+  .person.attr-pending .name { color: #c62828; font-weight: 700; }
+  .person.on.attr-pending .name { color: #ffcdd2; }
+  .person .tight-avail {
+    color: #1565c0;
+    font-size: 10px;
+    font-weight: 600;
+    margin-left: 3px;
+  }
+  .person.on .tight-avail { color: #90caf9; }
+  .person .avail-miss,
+  .person .request-miss {
+    color: #ef6c00;
+    font-size: 10px;
+    font-weight: 600;
+    margin-left: 3px;
+  }
+  .person.on .avail-miss,
+  .person.on .request-miss { color: #ffcc80; }
+  .request .teacher-outside { color: #1565c0; font-weight: 700; }
   main {
     padding: 10px 12px;
     min-width: 0;
@@ -274,6 +433,7 @@ _PAGE = """<!DOCTYPE html>
   }
   .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
   .who-pick { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+  .person-campuses { font-size: 13px; color: var(--muted); font-weight: 700; }
   .who-pick select {
     font: inherit;
     font-weight: 400;
@@ -284,24 +444,33 @@ _PAGE = """<!DOCTYPE html>
     border-radius: 4px;
     background: #fff;
   }
-  .stats { color: var(--muted); }
   .request {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: max-content repeat(var(--request-cols, 1), minmax(8em, max-content));
+    column-gap: 12px;
+    row-gap: 2px;
     align-items: baseline;
-    gap: 2px 12px;
     margin: 0 0 6px;
-    padding: 2px 8px;
+    padding: 4px 8px;
     border: 1px solid var(--line);
     border-radius: 4px;
     background: #fff;
     font-size: 11px;
     line-height: 1.35;
   }
-  .request-title { color: var(--muted); }
-  .request-sep { color: var(--line); }
+  .request-row { display: contents; }
+  .request-title { color: var(--muted); white-space: nowrap; }
+  .request-cell { white-space: nowrap; }
   .request .count-short { color: #c62828; font-weight: 700; }
   .request .count-over { color: #1565c0; font-weight: 700; }
+  .request-group-line {
+    grid-column: 1 / -1;
+    margin-top: 4px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.4;
+    white-space: normal;
+  }
   .card, .who, .meta, .subject { overflow-wrap: anywhere; }
   .sheet {
     overflow-x: clip;
@@ -310,6 +479,14 @@ _PAGE = """<!DOCTYPE html>
     min-height: 0;
     border: 1px solid var(--line);
     background: var(--panel);
+  }
+  .student-message {
+    margin-top: 8px;
+    padding: 4px 2px 2px;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--muted);
+    white-space: normal;
   }
   .grid {
     display: grid;
@@ -344,6 +521,31 @@ _PAGE = """<!DOCTYPE html>
   .date.off, .cell.off { background: var(--off); }
   .date.off .tag { color: var(--off-ink); font-weight: 700; }
   .cell.closed { background: #e4e4e4; }
+  .cell.add-blocked {
+    position: relative;
+    background: #d8d6d2;
+  }
+  .cell.add-blocked::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: rgba(70, 68, 64, 0.28);
+    pointer-events: none;
+    z-index: 2;
+  }
+  .cell.student-open {
+    position: relative;
+    background: #dff3ec;
+    box-shadow: inset 0 0 0 2px #3d8f78;
+  }
+  .cell.student-open.add-blocked {
+    background: #dff3ec;
+    box-shadow: inset 0 0 0 2px #3d8f78;
+  }
+  .cell.student-open.add-blocked::after { display: none; }
+  .cell.can-move.student-open {
+    box-shadow: inset 0 0 0 2px #f0a8b8;
+  }
   .cell { min-height: 36px; }
   .card { position: relative; border-radius: 3px; padding: 2px 3px; margin-bottom: 2px; cursor: pointer; }
   .card:last-child { margin-bottom: 0; }
@@ -361,6 +563,7 @@ _PAGE = """<!DOCTYPE html>
   .card.group.other { background: color-mix(in srgb, var(--other) 58%, #8a9098 42%); }
   .subject { font-weight: 700; font-size: 11px; line-height: 1.25; }
   .who { font-size: 11px; font-weight: 700; line-height: 1.25; }
+  .who.short-lessons { color: #c62828; }
   .who.drag { cursor: grab; }
   .cell.drop-ok { box-shadow: inset 0 0 0 2px var(--accent); }
   .cell.drop-no { cursor: not-allowed; }
@@ -368,8 +571,8 @@ _PAGE = """<!DOCTYPE html>
   .meta { font-size: 10px; line-height: 1.25; color: var(--muted); }
   .ol { color: var(--ol); font-weight: 700; }
   .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px; font-size: 12px; color: var(--muted); }
-  .legend span { white-space: nowrap; }
-  .edit-tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .edit-tools { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; width: 100%; }
+  .edit-locks { margin-left: auto; display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
   .edit-props {
     display: inline-flex;
     flex-wrap: wrap;
@@ -404,8 +607,10 @@ _PAGE = """<!DOCTYPE html>
     font-size: 10px;
   }
   .card.picked { outline: 2px solid var(--accent); outline-offset: 1px; }
-  .cell.can-move { box-shadow: inset 0 0 0 2px #f0a8b8; cursor: pointer; }
-  .card.can-swap { outline: 2px solid #f0a8b8; outline-offset: -1px; }
+  .cell.can-move, .cell.slot-pick { box-shadow: inset 0 0 0 2px #f0a8b8; cursor: pointer; }
+  .cell.can-displace { box-shadow: inset 0 0 0 2px #1565c0; cursor: pointer; }
+  .card.can-swap, .card.can-fill, .card.can-delete { outline: 2px solid #f0a8b8; outline-offset: -1px; }
+  .card.displacing { outline: 2px solid #1565c0; outline-offset: -1px; }
   .add-panel {
     display: flex;
     flex-wrap: wrap;
@@ -453,13 +658,22 @@ _PAGE = """<!DOCTYPE html>
     gap: 8px 12px;
   }
   .attr-grid label { display: grid; gap: 3px; font-size: 12px; font-weight: 700; }
+  .attr-grid label[hidden] { display: none !important; }
   .attr-grid .guide { font-size: 10px; font-weight: 400; color: var(--muted); line-height: 1.35; }
-  .attr-grid select, .attr-grid input {
+  .attr-grid select, .attr-grid input, .attr-grid textarea {
     font: inherit;
     font-weight: 400;
     padding: 5px 6px;
     border: 1px solid var(--line);
     border-radius: 4px;
+  }
+  .attr-grid textarea {
+    min-height: 4.5em;
+    resize: vertical;
+    line-height: 1.35;
+  }
+  .attr-grid .attr-notes {
+    grid-column: span 2;
   }
   .attr-ng {
     display: flex;
@@ -470,6 +684,20 @@ _PAGE = """<!DOCTYPE html>
   .attr-ng label { display: inline-flex; align-items: center; gap: 4px; font-weight: 400; }
   .attr-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .attr-actions .login-error { margin: 0; }
+  .attr-actions .login-error.is-ok { color: #1a5fb4; }
+  .attr-actions .login-error.is-busy { color: var(--muted); }
+  .attr-message {
+    margin: 2px 0 0;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--muted);
+    white-space: normal;
+  }
+  .attr-message strong {
+    font-weight: 700;
+    color: var(--ink);
+    margin-right: 0.4em;
+  }
   .swatch { display: inline-block; width: 10px; height: 10px; margin-right: 4px; vertical-align: -1px; border: 1px solid var(--line); }
   .swatch.sansu { background: var(--sansu); }
   .swatch.kokugo { background: var(--kokugo); }
@@ -491,12 +719,11 @@ _PAGE = """<!DOCTYPE html>
     aside, .who-pick, #prev-person, #next-person, #clear-focus, #print, #move-note, .edit-tools { display: none !important; }
     main { height: auto; overflow: visible; padding: 0; display: block; }
     .legend { margin: 0 0 6px; }
-    .stats { display: block; margin: 0 0 6px; color: var(--ink); font-size: 16px; font-weight: 700; }
     .sheet { overflow: visible; max-height: none; border: none; }
     .head, .date { position: static; }
     .grid.focusing .card:not(.on) { opacity: 1; outline: none; }
-    .cell.can-move { box-shadow: none; }
-    .card.can-swap { outline: none; }
+    .cell.can-move, .cell.slot-pick, .cell.can-displace, .cell.student-open { box-shadow: none; }
+    .card.can-swap, .card.can-fill, .card.can-delete, .card.displacing { outline: none; }
   }
   .login-gate {
     position: fixed;
@@ -583,7 +810,7 @@ _PAGE = """<!DOCTYPE html>
 <div class="app">
   <aside>
     <div>
-      <h1>夏期講習カレンダー</h1>
+      <h1>講習カレンダー</h1>
       <p class="range" id="range"></p>
       <div class="session-bar" id="session-bar" hidden>
         <span><strong id="session-name"></strong>（<span id="session-role"></span>）</span>
@@ -603,16 +830,10 @@ _PAGE = """<!DOCTYPE html>
   </aside>
   <main>
     <div class="legend">
-      <span><i class="swatch sansu"></i>算数</span>
-      <span><i class="swatch kokugo"></i>国語</span>
-      <span><i class="swatch rika"></i>理科</span>
-      <span><i class="swatch shakai"></i>社会</span>
-      <span><span class="ol">OL</span></span>
-      <span><i class="swatch off"></i>公休</span>
-      <span><i class="swatch closed"></i>✕・出勤不可</span>
       <div class="edit-tools" id="edit-tools">
         <button type="button" id="edit-toggle">編集</button>
         <button type="button" id="edit-move" hidden>移動</button>
+        <button type="button" id="edit-copy" hidden>コピー</button>
         <button type="button" id="edit-delete" hidden>削除</button>
         <button type="button" id="edit-add" hidden>新規</button>
         <span class="edit-props" id="edit-props" hidden>
@@ -620,9 +841,11 @@ _PAGE = """<!DOCTYPE html>
           <select id="edit-mode" title="形態" aria-label="形態"></select>
           <select id="edit-campus" title="校舎" aria-label="校舎"></select>
         </span>
-        <button type="button" id="lock-lesson" class="lock-btn lock-lesson" hidden title="選択中のコマだけロック">🔑コマ</button>
-        <button type="button" id="lock-subject" class="lock-btn lock-subject" hidden title="選択中の科目をロック">🔑科目</button>
-        <button type="button" id="lock-all" class="lock-btn lock-all" hidden title="表示中の講師・生徒をすべてロック">🔑all</button>
+        <span class="edit-locks">
+          <button type="button" id="lock-lesson" class="lock-btn lock-lesson" hidden title="選択中のコマだけロック">🔑コマ</button>
+          <button type="button" id="lock-subject" class="lock-btn lock-subject" hidden title="選択中の科目をロック">🔑科目</button>
+          <button type="button" id="lock-all" class="lock-btn lock-all" hidden title="表示中の講師・生徒をすべてロック">🔑all</button>
+        </span>
       </div>
     </div>
     <form class="add-panel" id="add-panel" hidden>
@@ -652,10 +875,10 @@ _PAGE = """<!DOCTYPE html>
       </label>
       <button type="button" id="prev-person">前の講師</button>
       <button type="button" id="next-person">次の講師</button>
+      <span class="person-campuses" id="person-campuses" hidden></span>
       <button type="button" id="print">印刷</button>
       <button type="button" id="attr-open" hidden>属性を編集</button>
       <button type="button" id="clear-focus" hidden>強調を解除</button>
-      <span class="stats" id="stats"></span>
       <span id="move-note"></span>
     </div>
     <form class="attr-panel" id="attr-panel" hidden>
@@ -666,7 +889,7 @@ _PAGE = """<!DOCTYPE html>
           <select id="attr-consecutive"></select>
         </label>
         <label>1日上限
-          <span class="guide">1日のなかで受講できる最大コマ数です（空きコマや自習を含めない）。特に記入がなければ2コマまでとします。</span>
+          <span class="guide">1日のなかで受講できる最大コマ数です（空きコマや自習を含めない）。</span>
           <select id="attr-daily"></select>
         </label>
         <label>校舎移動
@@ -681,32 +904,42 @@ _PAGE = """<!DOCTYPE html>
           <span class="guide">2コマ続けるのが厳しい科目があれば選んでください（複数可）。</span>
           <div class="attr-ng" id="attr-ng"></div>
         </label>
+        <label id="attr-alone-ng-wrap" hidden>二人きり対面NG
+          <span class="guide">申し込みのある講師から選びます。選んだ講師との対面が二人きりにならないようにします。</span>
+          <div class="attr-ng" id="attr-alone-ng"></div>
+          <span class="guide" id="attr-alone-ng-empty" hidden>申し込み講師がありません</span>
+        </label>
         <label>期限日
           <span class="guide">テスト日程があり、試験日までに受講を終えたいケースで入力します。</span>
           <input id="attr-deadline" type="date">
         </label>
-        <label>期限の強さ
-          <span class="guide">ご家庭からの要望が強くない場合は「希望」を選んでください。強い場合は「必須」。</span>
+        <label id="attr-strength-wrap" hidden>期限の強さ
+          <span class="guide">ご家庭からの要望が強くない場合は「希望」、強い場合は「必須」。</span>
           <select id="attr-strength"></select>
         </label>
         <label>空きコマ上限
-          <span class="guide">自習や休憩で空いても問題のないコマ数です。未入力なら1コマ空きまで可。空き不可なら0。</span>
+          <span class="guide">対面同士のあいだの空きの限界です。未入力なら最大1コマ。空き不可なら0。対面↔OL・OL同士は最大5コマ（またはこの上限の大きい方）まで可。希望の幅はコマ間自習へ。</span>
           <select id="attr-gap"></select>
         </label>
         <label>通塾頻度
           <span class="guide">分散したいなら散らす、まとめたいなら固める。特に要望がなければほどほど。</span>
           <select id="attr-attendance"></select>
         </label>
+        <label class="attr-notes">注意事項
+          <span class="guide">スタッフ向けの申し送り。生徒属性シートの「注意事項」列に保存されます。</span>
+          <textarea id="attr-notes" rows="3"></textarea>
+        </label>
       </div>
       <div class="attr-actions">
-        <button type="button" id="attr-save">保存</button>
-        <button type="button" id="attr-complete">入力完了</button>
+        <button type="button" id="attr-save">保存（入力完了）</button>
         <button type="button" id="attr-cancel">閉じる</button>
         <span class="login-error" id="attr-error"></span>
       </div>
+      <p class="attr-message" id="attr-message" hidden><strong>message</strong><span id="attr-message-text"></span></p>
     </form>
     <div class="request" id="request" hidden></div>
     <div class="sheet" id="board"></div>
+    <div class="student-message" id="student-message" hidden></div>
   </main>
 </div>
 <script id="schedule" type="application/json">__DATA__</script>
@@ -719,9 +952,24 @@ const CODES = PAYLOAD.codes || { students: {}, teachers: {} };
 const DESKS = PAYLOAD.desks || {};
 const CAMPUSES = PAYLOAD.campuses || [];
 const ROSTER = PAYLOAD.roster || { teachers: [], students: [], teacherKinds: {} };
+const ASSIGNED_TEACHERS = PAYLOAD.assignedTeachers || {};
+const TEACHER_META = PAYLOAD.teacherMeta || {};
+const OUTSIDE_TEACHER_STUDENTS = new Set(PAYLOAD.outsideTeacherStudents || []);
+const OUTSIDE_NOMINATIONS = PAYLOAD.outsideNominations || {};
+const SURVEY_PENDING_STUDENTS = new Set(PAYLOAD.surveyPendingStudents || []);
+const SURVEY_PENDING_TEACHERS = new Set(PAYLOAD.surveyPendingTeachers || []);
+const STUDENT_MESSAGES = PAYLOAD.studentMessages || {};
 let STUDENT_ATTRS = PAYLOAD.studentAttrs || {};
-const NG = PAYLOAD.ng || { alone: [], meet: [] };
+let NG = PAYLOAD.ng || { alone: [], meet: [] };
 const EMPLOYEES = new Set(PAYLOAD.employees || []);
+const STUDENT_GENDERS = PAYLOAD.studentGenders || {};
+const EMPLOYEE_HOLIDAY_COUNT = Number(PAYLOAD.employeeHolidayCount || 0);
+const GROUP_REQUESTS = PAYLOAD.groupRequests || {};
+const STUDENT_GROUP_REQUESTS = PAYLOAD.studentGroupRequests || {};
+const GENDER_ALONE_MESSAGE =
+  "非常勤の男講師と女生徒の対面は、同校舎同時限に他の対面講師か在籍社員が必要です";
+const EXPLICIT_ALONE_MESSAGE =
+  "二人きり対面NGのため、同校舎同時限に他の対面講師か在籍社員が必要です";
 const PLAN = PAYLOAD.plan || "";
 const LOGINS = PAYLOAD.logins || [];
 const MODES = ["対面", "オンライン"];
@@ -729,13 +977,17 @@ const ATTR_YES_NO = ["なし", "あり"];
 const ATTR_STRENGTH = ["", "希望", "必須"];
 const ATTR_ATTENDANCE = ["ほどほど", "固める", "散らす"];
 let attrStudent = "";
+let attrBaseline = "";
+let attrSaving = false;
 const MANUAL_KEY = PLAN ? "koma-manual-moves:" + PLAN : "koma-manual-moves";
 const DELETE_KEY = PLAN ? "koma-manual-deletes:" + PLAN : "koma-manual-deletes";
 const LOCK_KEY = PLAN ? "koma-manual-locks:" + PLAN : "koma-manual-locks";
 const SESSION_KEY = PLAN ? "koma-login:" + PLAN : "koma-login";
-if (PLAN) {
-  document.title = "夏期講習カレンダー " + PLAN;
-  document.querySelector("h1").textContent = "夏期講習カレンダー " + PLAN;
+const ADD_DRAFT_KEY = PLAN ? "koma-add-draft:" + PLAN : "koma-add-draft";
+{
+  const COURSE = (PAYLOAD.courseName || "講習") + "カレンダー";
+  document.title = PLAN ? (COURSE + " " + PLAN) : COURSE;
+  document.querySelector("h1").textContent = document.title;
 }
 let session = null;
 function findAccount(username, password) {
@@ -743,7 +995,14 @@ function findAccount(username, password) {
 }
 function loadSession() {
   if (!LOGINS.length) {
-    session = { name: "", username: "", password: "", canEdit: true };
+    session = {
+      name: "",
+      username: "",
+      password: "",
+      canEdit: true,
+      canViewAll: true,
+      canSaveAttrs: true,
+    };
     return;
   }
   try {
@@ -753,17 +1012,20 @@ function loadSession() {
       return;
     }
     const account = findAccount(raw.username, raw.password);
-    session = account
-      ? {
-          name: account.name,
-          username: account.username,
-          password: account.password,
-          canEdit: Boolean(account.canEdit),
-        }
-      : null;
+    session = account ? sessionFromAccount(account) : null;
   } catch (error) {
     session = null;
   }
+}
+function sessionFromAccount(account) {
+  return {
+    name: account.name,
+    username: account.username,
+    password: account.password,
+    canEdit: Boolean(account.canEdit),
+    canViewAll: Boolean(account.canViewAll || account.canEdit),
+    canSaveAttrs: Boolean(account.canSaveAttrs || account.canEdit),
+  };
 }
 function saveSession() {
   if (!session || !LOGINS.length) {
@@ -802,8 +1064,10 @@ function syncLoginUi() {
     planActions.hidden = true;
     state.edit = false;
     state.pick = null;
+    state.slot = null;
     state.focus = "";
     document.getElementById("edit-move").hidden = true;
+    document.getElementById("edit-copy").hidden = true;
     document.getElementById("edit-delete").hidden = true;
     document.getElementById("edit-add").hidden = true;
     document.getElementById("edit-toggle").className = "";
@@ -813,13 +1077,19 @@ function syncLoginUi() {
   gate.hidden = true;
   bar.hidden = false;
   document.getElementById("session-name").textContent = session.name;
-  document.getElementById("session-role").textContent = session.canEdit ? "編集可" : "閲覧のみ";
+  document.getElementById("session-role").textContent = session.canEdit
+    ? "編集可"
+    : session.canViewAll
+      ? "スタッフ（属性のみ）"
+      : "閲覧のみ";
   tools.hidden = !session.canEdit;
   planActions.hidden = !session.canEdit;
   if (!session.canEdit) {
     state.edit = false;
     state.pick = null;
+    state.slot = null;
     document.getElementById("edit-move").hidden = true;
+    document.getElementById("edit-copy").hidden = true;
     document.getElementById("edit-delete").hidden = true;
     document.getElementById("edit-add").hidden = true;
     document.getElementById("edit-toggle").className = "";
@@ -996,11 +1266,88 @@ function eachDay() {
   return days;
 }
 
-const dates = DATA.map((row) => row.date).sort();
-const courseStart = dates[0];
-const courseEnd = dates[dates.length - 1];
+const dates = DATA.map((row) => row.date).filter(Boolean).sort();
+const courseStart = dates[0] || PAYLOAD.courseStart || "";
+const courseEnd = dates[dates.length - 1] || PAYLOAD.courseEnd || courseStart;
 const SUBJECTS = ["算数", "国語", "理科", "社会", "英語"];
-const state = { mode: "teacher", query: "", name: "", focus: "", edit: false, tool: "move", pick: null };
+const state = {
+  mode: "teacher",
+  query: "",
+  name: "",
+  focus: "",
+  edit: false,
+  tool: "",
+  pick: null,
+  slot: null,
+  displace: null,
+  lastTeacher: "",
+  lastStudent: "",
+};
+function rememberCurrentPerson() {
+  if (state.mode === "teacher" && state.name) state.lastTeacher = state.name;
+  if (state.mode === "student" && state.name) state.lastStudent = state.name;
+}
+function restorePerson(mode) {
+  if (mode === "teacher") {
+    if (state.lastTeacher && canOpenTeacherPage(state.lastTeacher) && teacherEntries.has(state.lastTeacher)) {
+      state.name = state.lastTeacher;
+      return;
+    }
+  } else if (state.lastStudent && canOpenStudentPage(state.lastStudent)) {
+    const list = names();
+    if (list.includes(state.lastStudent)) {
+      state.name = state.lastStudent;
+      return;
+    }
+  }
+  pickDefault();
+}
+function keepEditAfterViewChange() {
+  state.pick = null;
+  state.slot = null;
+  state.displace = null;
+  state.query = "";
+  document.getElementById("q").value = "";
+  document.getElementById("mode-teacher").className = state.mode === "teacher" ? "on" : "";
+  document.getElementById("mode-student").className = state.mode === "student" ? "on" : "";
+  const personWord = state.mode === "teacher" ? "講師" : "生徒";
+  document.getElementById("prev-person").textContent = "前の" + personWord;
+  document.getElementById("next-person").textContent = "次の" + personWord;
+  document.getElementById("list-label").textContent = personWord + "の名前をクリックすると切り替わります";
+  syncPersonNav();
+  if (state.tool === "add") prepareAddPanel();
+  syncAddPanel();
+  syncEditProps();
+  syncLockButtons();
+}
+function syncPersonNav() {
+  const studentMode = state.mode === "student";
+  document.getElementById("prev-person").hidden = studentMode;
+  document.getElementById("next-person").hidden = studentMode;
+  const box = document.getElementById("person-campuses");
+  box.hidden = false;
+  if (studentMode) {
+    const campuses = studentCampusesOf(state.name);
+    box.textContent = campuses.length
+      ? "申し込み校舎: " + campuses.join("・")
+      : "申し込み校舎: （なし）";
+    return;
+  }
+  const campuses = teacherCampusesOf(state.name);
+  box.textContent = campuses.length
+    ? "勤務校舎: " + campuses.join("・")
+    : "勤務校舎: （なし）";
+}
+function studentCampusesOf(name) {
+  const table = ROSTER.studentCampuses || {};
+  if (!name) return [];
+  if (table[name] && table[name].length) return table[name];
+  const compact = compactName(name);
+  for (const [key, list] of Object.entries(table)) {
+    if (compactName(key) === compact && list && list.length) return list;
+  }
+  return [];
+}
 
 function baseSubject(text) {
   return SUBJECTS.find((subject) => text.startsWith(subject)) || "";
@@ -1009,9 +1356,25 @@ function isGroupLesson(row) {
   const kind = row.kind || "";
   return kind === "集団・少人数" || kind.includes("集団") || kind.includes("少人数");
 }
+function groupKindMark(kind) {
+  const text = kind || "";
+  if (text === "少人数" || text.startsWith("少")) return "少";
+  if (text === "集団" || text.startsWith("集")) return "集";
+  if (text.includes("少人数") && !text.includes("集団")) return "少";
+  if (text.includes("集団") && !text.includes("少人数")) return "集";
+  return "";
+}
+function groupShortLabel(row) {
+  return groupKindMark(row.kind);
+}
 function subjectLine(row) {
   const raw = row.subject || "";
-  if (isGroupLesson(row)) return raw || row.kind || "集団・少人数";
+  if (isGroupLesson(row)) {
+    const mark = groupShortLabel(row);
+    const rest = raw.replace(/^\\d+\\s*年/, "");
+    if (mark && rest) return mark + " · " + rest;
+    return mark || raw || row.kind || "集団";
+  }
   const base = baseSubject(raw);
   if (!raw) return row.kind || "";
   if (base && raw !== base) return base + " · " + raw;
@@ -1044,9 +1407,30 @@ function groupIncludesStudent(item, student) {
 }
 function subjectsOf(name) {
   const found = [];
+  const groupCounts = { 集: 0, 少: 0 };
+  const seenGroup = new Set();
   for (const row of lessonRows(name)) {
+    if (isGroupLesson(row)) {
+      const key = groupSessionKey(row);
+      if (seenGroup.has(key)) continue;
+      seenGroup.add(key);
+      const mark = groupKindMark(row.kind);
+      if (mark === "集" || mark === "少") groupCounts[mark] += 1;
+      continue;
+    }
     const base = baseSubject(row.subject || "") || row.subject;
     if (base && !found.includes(base)) found.push(base);
+  }
+  if (groupCounts["集"]) found.unshift("集" + groupCounts["集"]);
+  if (groupCounts["少"]) {
+    const at = found.findIndex((label) => label.startsWith("集"));
+    found.splice(at < 0 ? 0 : at + 1, 0, "少" + groupCounts["少"]);
+  }
+  if (!found.length) {
+    for (const line of REQUESTS[name] || []) {
+      const base = baseSubject(line.subject || "") || line.subject;
+      if (base && !found.includes(base)) found.push(base);
+    }
   }
   return found;
 }
@@ -1054,52 +1438,215 @@ function subjectsOf(name) {
 function source() {
   return state.mode === "teacher" ? teacherEntries : studentEntries;
 }
+function compactName(text) {
+  return String(text || "").replace(/[\\s\\u3000]+/g, "");
+}
 function compareName(a, b) {
   return a.localeCompare(b, "ja", { numeric: true });
 }
-function assignedStudents(teacher) {
+function teacherRoleRank(name) {
+  const meta = teacherMetaFor(name);
+  const role = meta && meta.role ? meta.role : "";
+  if (role === "校長") return 0;
+  if (role === "社員") return 1;
+  if (role === "管理") return 2;
+  if (role === "非常勤") return 3;
+  return 4;
+}
+function sharesCampusWith(left, right) {
+  const campuses = new Set(teacherCampusesOf(left));
+  if (!campuses.size) return false;
+  return teacherCampusesOf(right).some((campus) => campuses.has(campus));
+}
+function resolveTeacherName(name) {
+  if (!name) return "";
+  const all = allTeacherNames();
+  if (all.includes(name)) return name;
+  const matched = all.find((item) => teacherNameMatches(item, name));
+  return matched || name;
+}
+function compareTeacherList(a, b, selfName) {
+  // 担当校舎の講師 → それ以外（校長→社員→非常勤）。自身は sortTeacherNames で先頭固定。
+  const self = resolveTeacherName(selfName);
+  const bucket = (name) => {
+    if (self && (name === self || teacherNameMatches(name, self))) return 0;
+    if (self && sharesCampusWith(self, name)) return 1;
+    return 2;
+  };
+  const leftBucket = bucket(a);
+  const rightBucket = bucket(b);
+  if (leftBucket !== rightBucket) return leftBucket - rightBucket;
+  const leftRole = teacherRoleRank(a);
+  const rightRole = teacherRoleRank(b);
+  if (leftRole !== rightRole) return leftRole - rightRole;
+  return compareName(a, b);
+}
+function sortTeacherNames(list, selfName) {
+  const self = resolveTeacherName(selfName);
+  const unique = [...new Set(list)];
+  // 時間割や講師属性にいなくても、ログイン本人は一覧へ出して先頭にする
+  if (self && !unique.some((name) => name === self || teacherNameMatches(name, self))) {
+    unique.push(self);
+  }
+  const selfKey =
+    unique.find((name) => name === self || teacherNameMatches(name, self)) || self;
+  const others = unique.filter((name) => name !== selfKey);
+  others.sort((a, b) => compareTeacherList(a, b, selfKey));
+  if (selfKey) return [selfKey, ...others];
+  return others;
+}
+function teacherNameMatches(left, right) {
+  const a = compactName(left);
+  const b = compactName(right);
+  if (!a || !b) return false;
+  return a === b || a.startsWith(b) || b.startsWith(a);
+}
+function splitTeacherNames(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return [];
+  const parts = raw.split(/[,，、]+/).map((part) => part.trim()).filter(Boolean);
+  if (parts.length > 1) return parts;
+  return [raw];
+}
+function studentsFromAssignedTeachers(teacher) {
   const found = new Set();
+  if (!teacher) return found;
+  for (const [student, bySubject] of Object.entries(ASSIGNED_TEACHERS)) {
+    for (const names of Object.values(bySubject || {})) {
+      if ((names || []).some((name) => teacherNameMatches(name, teacher))) {
+        found.add(student);
+        break;
+      }
+    }
+  }
+  return found;
+}
+function assignedStudents(teacher) {
+  const found = studentsFromAssignedTeachers(teacher);
   if (!teacher) return found;
   for (const row of DATA) {
     if (row.teacher === teacher && row.student) found.add(row.student);
   }
   for (const [student, lines] of Object.entries(REQUESTS)) {
-    if ((lines || []).some((line) => line.teacher === teacher)) found.add(student);
+    if ((lines || []).some((line) => teacherNameMatches(line.teacher, teacher))) found.add(student);
   }
   return found;
 }
+function teacherMetaFor(name) {
+  if (!name) return null;
+  if (TEACHER_META[name]) return TEACHER_META[name];
+  for (const [key, meta] of Object.entries(TEACHER_META)) {
+    if (teacherNameMatches(key, name)) return meta;
+  }
+  return null;
+}
+function visibleStudents(teacher) {
+  const found = assignedStudents(teacher);
+  const meta = teacherMetaFor(teacher);
+  if (!meta || meta.role !== "校長") return found;
+  const campuses = new Set(meta.campuses || []);
+  if (!campuses.size) return found;
+  for (const [name, info] of Object.entries(TEACHER_META)) {
+    if (teacherNameMatches(name, teacher)) continue;
+    const other = info.campuses || [];
+    if (!other.some((campus) => campuses.has(campus))) continue;
+    for (const student of assignedStudents(name)) found.add(student);
+  }
+  return found;
+}
+function teacherCampusesOf(name) {
+  const meta = teacherMetaFor(name);
+  return meta && meta.campuses ? meta.campuses.slice() : [];
+}
+function campusColleagueTeachers(principal) {
+  const found = new Set();
+  const meta = teacherMetaFor(principal);
+  if (!meta || meta.role !== "校長") return found;
+  const campuses = new Set(meta.campuses || []);
+  if (!campuses.size) return found;
+  for (const [name, info] of Object.entries(TEACHER_META)) {
+    if (teacherNameMatches(name, principal)) continue;
+    const role = info.role || "";
+    if (role !== "非常勤" && role !== "社員" && role !== "管理") continue;
+    const other = info.campuses || [];
+    if (!other.some((campus) => campuses.has(campus))) continue;
+    found.add(name);
+  }
+  return found;
+}
+function visibleTeachers(teacher) {
+  const found = new Set();
+  if (!teacher) return found;
+  for (const name of allTeacherNames()) {
+    if (teacherNameMatches(name, teacher)) found.add(name);
+  }
+  if (!found.size) found.add(teacher);
+  for (const name of campusColleagueTeachers(teacher)) found.add(name);
+  return found;
+}
 function isViewerOnly() {
-  return Boolean(session && session.name && !session.canEdit);
+  return Boolean(session && session.name && !session.canEdit && !session.canViewAll);
+}
+function isPrincipalSession() {
+  const meta = session && session.name ? teacherMetaFor(session.name) : null;
+  return Boolean(meta && meta.role === "校長");
 }
 function canOpenTeacherPage(name) {
   if (!name) return false;
   if (!isViewerOnly()) return true;
-  return name === session.name;
+  if (teacherNameMatches(name, session.name)) return true;
+  if (isPrincipalSession()) return visibleTeachers(session.name).has(name);
+  return false;
 }
 function canOpenStudentPage(name) {
   if (!name) return false;
   if (!isViewerOnly()) return true;
-  return assignedStudents(session.name).has(name);
+  return visibleStudents(session.name).has(name);
+}
+function allStudentNames() {
+  const found = new Set(studentEntries.keys());
+  for (const name of Object.keys(REQUESTS)) {
+    if (name) found.add(name);
+  }
+  for (const name of ROSTER.students || []) {
+    if (name) found.add(name);
+  }
+  for (const name of Object.keys(ASSIGNED_TEACHERS)) {
+    if (name) found.add(name);
+  }
+  for (const name of OUTSIDE_TEACHER_STUDENTS) {
+    if (name) found.add(name);
+  }
+  return [...found];
+}
+function allTeacherNames() {
+  const found = new Set(teacherEntries.keys());
+  for (const name of ROSTER.teachers || []) {
+    if (name) found.add(name);
+  }
+  for (const account of LOGINS) {
+    if (!account || !account.name) continue;
+    if (account.username === "staff") continue;
+    found.add(account.name);
+  }
+  return [...found];
 }
 function names() {
   if (isViewerOnly()) {
     if (state.mode === "teacher") {
-      return teacherEntries.has(session.name) ? [session.name] : [];
+      return sortTeacherNames([...visibleTeachers(session.name)], session.name);
     }
-    return [...assignedStudents(session.name)].sort(compareName);
+    return [...visibleStudents(session.name)].sort(compareName);
   }
-  const all = [...source().keys()];
+  const all = state.mode === "student" ? allStudentNames() : allTeacherNames();
+  if (state.mode === "teacher") {
+    const selfName = session && session.name ? session.name : "";
+    return sortTeacherNames(all, selfName);
+  }
   if (!session || !session.name) {
     return all.sort(compareName);
   }
-  if (state.mode === "teacher") {
-    return all.sort((a, b) => {
-      if (a === session.name) return -1;
-      if (b === session.name) return 1;
-      return compareName(a, b);
-    });
-  }
-  const mine = assignedStudents(session.name);
+  const mine = visibleStudents(session.name);
   return all.sort((a, b) => {
     const aMine = mine.has(a) ? 0 : 1;
     const bMine = mine.has(b) ? 0 : 1;
@@ -1107,15 +1654,26 @@ function names() {
     return compareName(a, b);
   });
 }
+function isKnownTeacher(name) {
+  if (!name) return false;
+  if (teacherEntries.has(name)) return true;
+  if ((ROSTER.teachers || []).some((item) => teacherNameMatches(item, name))) return true;
+  return LOGINS.some(
+    (account) =>
+      account &&
+      account.username !== "staff" &&
+      teacherNameMatches(account.name, name)
+  );
+}
 function pickDefault() {
   const list = names();
   if (session && session.name) {
-    if (state.mode === "teacher" && teacherEntries.has(session.name)) {
-      state.name = session.name;
+    if (state.mode === "teacher" && isKnownTeacher(session.name)) {
+      state.name = resolveTeacherName(session.name);
       return;
     }
     if (state.mode === "student") {
-      const mine = assignedStudents(session.name);
+      const mine = visibleStudents(session.name);
       const first = list.find((name) => mine.has(name));
       if (first) {
         state.name = first;
@@ -1126,7 +1684,7 @@ function pickDefault() {
   let best = list[0] || "";
   let bestCount = -1;
   for (const name of list) {
-    const count = source().get(name).filter((row) => row.period).length;
+    const count = (source().get(name) || []).filter((row) => row.period).length;
     if (count > bestCount) {
       best = name;
       bestCount = count;
@@ -1135,15 +1693,18 @@ function pickDefault() {
   state.name = best;
 }
 function openOwnTimetable() {
-  if (!session || !session.name || !teacherEntries.has(session.name)) {
+  if (!session || !session.name || !isKnownTeacher(session.name)) {
     pickDefault();
     return;
   }
   state.mode = "teacher";
   state.name = session.name;
+  state.lastTeacher = session.name;
   state.query = "";
   state.focus = "";
   state.pick = null;
+  state.slot = null;
+  state.displace = null;
   document.getElementById("q").value = "";
   document.getElementById("mode-teacher").className = "on";
   document.getElementById("mode-student").className = "";
@@ -1155,6 +1716,107 @@ openOwnTimetable();
 
 function lessonRows(name) {
   return (source().get(name) || []).filter((row) => row.period);
+}
+function teacherGroupCount(name) {
+  return Number(GROUP_REQUESTS[name] || 0);
+}
+function teacherIndividualPlacedCount(name) {
+  return lessonRows(name).filter((row) => !isGroupLesson(row)).length;
+}
+function teacherPlacedCount(name) {
+  // 集団・少人数は時間割へ仕込む前でもアンケート分を組めた数に入れる
+  return teacherIndividualPlacedCount(name) + teacherGroupCount(name);
+}
+function teacherRequestCount(name) {
+  let total = teacherGroupCount(name);
+  for (const lines of Object.values(REQUESTS)) {
+    for (const line of lines) {
+      if (line.teacher !== name) continue;
+      total += (line.face || 0) + (line.online || 0);
+    }
+  }
+  return total;
+}
+function teacherCourseDayCount() {
+  const start = PAYLOAD.courseStart || courseStart;
+  const end = PAYLOAD.courseEnd || courseEnd;
+  if (!start || !end) return eachDay().length;
+  let days = 0;
+  for (let day = start; day <= end; day = addDays(day, 1)) days += 1;
+  return days;
+}
+function teacherMaxCount(name) {
+  if (EMPLOYEES.has(name)) {
+    const holidays = new Set(
+      DATA.filter((row) => row.kind === "公休" && row.teacher === name).map((row) => row.date)
+    );
+    // 公休日が未配置でも、規定の公休日数ぶんは最大から引く
+    const off = Math.max(holidays.size, EMPLOYEE_HOLIDAY_COUNT);
+    return Math.max(0, teacherCourseDayCount() - off) * 8;
+  }
+  const codes = (CODES.teachers || {})[name] || {};
+  let open = 0;
+  for (const code of Object.values(codes)) {
+    if (code !== 0) open += 1;
+  }
+  return open;
+}
+function teacherCountLabel(name) {
+  return teacherPlacedCount(name) + "(" + teacherRequestCount(name) + "/" + teacherMaxCount(name) + ")";
+}
+function personCountLabel(name) {
+  if (state.mode === "teacher") return teacherCountLabel(name);
+  return String(lessonRows(name).length);
+}
+function studentRequestCount(name) {
+  let total = 0;
+  for (const line of REQUESTS[name] || []) {
+    total += Number(line.face || 0) + Number(line.online || 0);
+  }
+  return total;
+}
+function studentOpenAvailability(name) {
+  const codes = (CODES.students || {})[name] || {};
+  let slots = 0;
+  const days = new Set();
+  for (const [key, code] of Object.entries(codes)) {
+    if (Number(code) === 0) continue;
+    slots += 1;
+    const day = String(key).split("|")[0];
+    if (day) days.add(day);
+  }
+  return { slots, days: days.size, hasCodes: Object.keys(codes).length > 0 };
+}
+function studentHasTightAvailability(name) {
+  // 申し込みに対し空きが少ない／開いている日やコマが極端に少ない
+  const open = studentOpenAvailability(name);
+  if (!open.hasCodes) return false;
+  if (open.slots <= 8) return true;
+  if (open.days <= 3) return true;
+  const wanted = studentRequestCount(name);
+  if (wanted > 0 && open.slots <= wanted * 1.5) return true;
+  return false;
+}
+function studentHasNoClosedMark(name) {
+  // ✕が一つも無い → 空き入力もれの可能性（アンケート未は別表示）
+  const codes = (CODES.students || {})[name] || {};
+  const values = Object.values(codes);
+  if (!values.length) return false;
+  return values.every((code) => Number(code) !== 0);
+}
+function studentHasNoRequestCount(name) {
+  // 申し込みコマが0 → コマ入力もれの可能性
+  return studentRequestCount(name) <= 0;
+}
+function studentAllowsShift(name) {
+  const row = studentAttrsFor(name);
+  return Boolean(row && row.allowShift === "あり");
+}
+function studentShortIsUrgent(name, shortBy) {
+  // 前後倒しありは最大3コマ不足まで赤字にしない
+  if (shortBy <= 0) return false;
+  if (studentAllowsShift(name) && shortBy <= 3) return false;
+  return true;
 }
 
 function ensureVisiblePerson() {
@@ -1170,13 +1832,19 @@ function renderPeople() {
   const box = document.getElementById("people");
   const scroll = box.scrollTop;
   box.replaceChildren();
-  const query = state.query.trim();
+  const query = compactName(state.query);
   for (const name of names()) {
-    if (query && !name.includes(query)) continue;
+    if (query && !compactName(name).includes(query)) continue;
     const button = document.createElement("button");
     button.type = "button";
     let personClass = "person" + (name === state.name ? " on" : "");
-    if (state.mode === "student" && !attrsComplete(name)) personClass += " attr-pending";
+    const shortTeacher = peopleShortTeacher();
+    const shortBy = state.mode === "student" ? studentShortCount(name, shortTeacher) : 0;
+    if (state.mode === "student" && SURVEY_PENDING_STUDENTS.has(name)) personClass += " survey-pending";
+    else if (state.mode === "student" && !attrsComplete(name)) personClass += " attr-pending";
+    if (state.mode === "teacher" && SURVEY_PENDING_TEACHERS.has(name)) personClass += " teacher-survey-pending";
+    if (state.mode === "student" && studentShortIsUrgent(name, shortBy)) personClass += " short-lessons";
+    if (state.mode === "student" && OUTSIDE_TEACHER_STUDENTS.has(name)) personClass += " outside-teacher";
     button.className = personClass;
     const block = document.createElement("span");
     block.className = "nameblock";
@@ -1189,7 +1857,34 @@ function renderPeople() {
       mark.textContent = " 🔒";
       title.append(mark);
     }
+    if (state.mode === "student" && studentHasTightAvailability(name)) {
+      const tight = document.createElement("span");
+      tight.className = "tight-avail";
+      tight.textContent = "(空き少)";
+      title.append(tight);
+    }
+    if (state.mode === "student" && studentHasNoClosedMark(name)) {
+      const miss = document.createElement("span");
+      miss.className = "avail-miss";
+      miss.textContent = "(空き入力もれ？)";
+      title.append(miss);
+    }
+    if (state.mode === "student" && studentHasNoRequestCount(name)) {
+      const miss = document.createElement("span");
+      miss.className = "request-miss";
+      miss.textContent = "(コマ入力もれ？)";
+      title.append(miss);
+    }
     block.append(title);
+    if (state.mode === "teacher") {
+      const campuses = teacherCampusesOf(name);
+      if (campuses.length) {
+        const line = document.createElement("span");
+        line.className = "subjects";
+        line.textContent = campuses.join("・");
+        block.append(line);
+      }
+    }
     const subjects = subjectsOf(name);
     if (subjects.length) {
       const line = document.createElement("span");
@@ -1197,12 +1892,27 @@ function renderPeople() {
       line.textContent = subjects.join("・");
       block.append(line);
     }
+    const counts = document.createElement("span");
+    counts.className = "counts";
+    if (shortBy > 0) {
+      const short = document.createElement("span");
+      short.className = studentShortIsUrgent(name, shortBy) ? "short-count" : "short-count-soft";
+      short.textContent = "-" + shortBy;
+      counts.append(short);
+    }
     const count = document.createElement("span");
     count.className = "count";
-    count.textContent = String(lessonRows(name).length);
-    button.append(block, count);
+    count.textContent = personCountLabel(name);
+    counts.append(count);
+    button.append(block, counts);
     button.addEventListener("click", () => {
+      if (!confirmLeaveAttrIfNeeded(state.mode, name, state.focus)) return;
       state.name = name;
+      rememberCurrentPerson();
+      state.pick = null;
+      state.slot = null;
+      state.displace = null;
+      if (state.tool === "add") prepareAddPanel();
       renderPeople();
       renderBoard();
     });
@@ -1216,9 +1926,15 @@ function renderPeople() {
   for (const name of names()) {
     const option = document.createElement("option");
     option.value = name;
+    const bits = [];
+    if (state.mode === "teacher") {
+      const campuses = teacherCampusesOf(name);
+      if (campuses.length) bits.push(campuses.join("・"));
+    }
     const subjects = subjectsOf(name);
-    const detail = subjects.length ? subjects.join("・") + "・" : "";
-    option.textContent = name + "（" + detail + lessonRows(name).length + "）";
+    if (subjects.length) bits.push(subjects.join("・"));
+    bits.push(personCountLabel(name));
+    option.textContent = name + "（" + bits.join("・") + "）";
     picker.append(option);
   }
   picker.value = state.name;
@@ -1229,7 +1945,13 @@ function stepPerson(delta) {
   const index = list.indexOf(state.name);
   const next = list[index + delta];
   if (!next) return;
+  if (!confirmLeaveAttrIfNeeded(state.mode, next, state.focus)) return;
   state.name = next;
+  rememberCurrentPerson();
+  state.pick = null;
+  state.slot = null;
+  state.displace = null;
+  if (state.tool === "add") prepareAddPanel();
   renderPeople();
   renderBoard();
 }
@@ -1248,17 +1970,14 @@ function showStudent(name) {
     document.getElementById("move-note").textContent = "担当外の生徒ページは見れません";
     return;
   }
+  const fromTeacher = state.mode === "teacher" ? state.name : state.lastTeacher;
+  if (!confirmLeaveAttrIfNeeded("student", name, fromTeacher || "")) return;
+  rememberCurrentPerson();
   state.mode = "student";
   state.name = name;
-  state.focus = "";
-  state.pick = null;
-  state.query = "";
-  document.getElementById("q").value = "";
-  document.getElementById("mode-teacher").className = "";
-  document.getElementById("mode-student").className = "on";
-  document.getElementById("prev-person").textContent = "前の生徒";
-  document.getElementById("next-person").textContent = "次の生徒";
-  document.getElementById("list-label").textContent = "生徒の名前をクリックすると切り替わります";
+  state.lastStudent = name;
+  state.focus = fromTeacher || "";
+  keepEditAfterViewChange();
   renderPeople();
   renderBoard();
 }
@@ -1268,17 +1987,13 @@ function showTeacher(name) {
     document.getElementById("move-note").textContent = "他の講師の全体ページは見れません";
     return;
   }
+  if (!confirmLeaveAttrIfNeeded("teacher", name, "")) return;
+  rememberCurrentPerson();
   state.mode = "teacher";
   state.name = name;
+  state.lastTeacher = name;
   state.focus = "";
-  state.pick = null;
-  state.query = "";
-  document.getElementById("q").value = "";
-  document.getElementById("mode-teacher").className = "on";
-  document.getElementById("mode-student").className = "";
-  document.getElementById("prev-person").textContent = "前の講師";
-  document.getElementById("next-person").textContent = "次の講師";
-  document.getElementById("list-label").textContent = "講師の名前をクリックすると切り替わります";
+  keepEditAfterViewChange();
   renderPeople();
   renderBoard();
 }
@@ -1291,6 +2006,54 @@ function codeAt(table, name, day, period) {
   const rows = (table || {})[name] || {};
   const key = day + "|" + period;
   return Object.prototype.hasOwnProperty.call(rows, key) ? rows[key] : null;
+}
+
+function olDeskCounts(rows, day, period) {
+  const teachersByCampus = {};
+  const onlineStudents = new Set();
+  const faceCampuses = {};
+  for (const row of rows) {
+    if ((row.date || "") !== day || !row.period) continue;
+    const slot = Number(row.period);
+    const mode = row.mode || "";
+    const campus = (row.campus || "").trim();
+    const teacher = (row.teacher || "").trim();
+    const student = (row.student || "").trim();
+    if (mode === "オンライン" && slot === period) {
+      if (campus && teacher) {
+        if (!teachersByCampus[campus]) teachersByCampus[campus] = new Set();
+        teachersByCampus[campus].add(teacher);
+      }
+      if (student) onlineStudents.add(student);
+    } else if (mode === "対面" && campus && student && Math.abs(slot - period) === 1) {
+      if (!faceCampuses[student]) faceCampuses[student] = new Set();
+      faceCampuses[student].add(campus);
+    }
+  }
+  const counts = {};
+  for (const campus of Object.keys(teachersByCampus)) {
+    counts[campus] = teachersByCampus[campus].size;
+  }
+  for (const student of onlineStudents) {
+    for (const campus of faceCampuses[student] || []) {
+      counts[campus] = (counts[campus] || 0) + 1;
+    }
+  }
+  return counts;
+}
+
+function deskProblem(picture, day, period) {
+  if (!DESKS || !Object.keys(DESKS).length) return "";
+  const periods = [period - 1, period, period + 1].filter((p) => p >= 1 && p <= 8);
+  for (const p of periods) {
+    const counts = olDeskCounts(picture, day, p);
+    for (const campus of Object.keys(counts)) {
+      if (Object.prototype.hasOwnProperty.call(DESKS, campus) && counts[campus] > DESKS[campus]) {
+        return "OL卓が埋まっています";
+      }
+    }
+  }
+  return "";
 }
 
 function moveProblem(lesson, day, period, placing) {
@@ -1312,14 +2075,21 @@ function moveProblem(lesson, day, period, placing) {
   if (travelClash(lesson, "student", lesson.student, day, period) || travelClash(lesson, "teacher", lesson.teacher, day, period)) {
     return "隣のコマと校舎が違うので、移動の1コマがありません";
   }
-  if (lesson.mode === "オンライン" && Object.prototype.hasOwnProperty.call(DESKS, lesson.campus)) {
-    const names = new Set();
+  {
+    const picture = [];
+    let found = false;
     for (const row of DATA) {
-      if (row === lesson || row.mode !== "オンライン" || row.campus !== lesson.campus) continue;
-      if (row.date === day && row.period === period && row.teacher) names.add(row.teacher);
+      if (row === lesson) {
+        picture.push(Object.assign({}, lesson, { date: day, period: period }));
+        found = true;
+      } else {
+        picture.push(row);
+      }
     }
-    names.add(lesson.teacher);
-    if (names.size > DESKS[lesson.campus]) return "OL卓が埋まっています";
+    // 新規追加は DATA にまだ無いので、置き先のコマを足して卓を数える
+    if (!found) picture.push(Object.assign({}, lesson, { date: day, period: period }));
+    const deskReason = deskProblem(picture, day, period);
+    if (deskReason) return deskReason;
   }
   if (lesson.mode === "対面") {
     const meet = meetNgProblem(lesson, day, period);
@@ -1337,6 +2107,18 @@ function isMeetNg(left, right) {
 function isAloneNg(teacher, student) {
   return (NG.alone || []).some((pair) => pair[0] === teacher && pair[1] === student);
 }
+function genderNeedsChaperone(teacher, student) {
+  const meta = teacherMetaFor(teacher) || {};
+  if ((meta.role || "") !== "非常勤") return false;
+  if ((meta.gender || "") !== "男") return false;
+  if ((STUDENT_GENDERS[student] || "") !== "女") return false;
+  return true;
+}
+function aloneReason(teacher, student) {
+  if (isAloneNg(teacher, student)) return EXPLICIT_ALONE_MESSAGE;
+  if (genderNeedsChaperone(teacher, student)) return GENDER_ALONE_MESSAGE;
+  return "";
+}
 function meetNgProblem(lesson, day, period) {
   if (!lesson.student || !lesson.campus) return "";
   for (const row of DATA) {
@@ -1349,7 +2131,8 @@ function meetNgProblem(lesson, day, period) {
   return "";
 }
 function aloneNgProblem(lesson, day, period) {
-  if (!isAloneNg(lesson.teacher, lesson.student) || !lesson.campus) return "";
+  const reason = aloneReason(lesson.teacher, lesson.student);
+  if (!reason || !lesson.campus) return "";
   const facePeriods = {};
   for (const row of DATA) {
     const use = row === lesson
@@ -1375,11 +2158,30 @@ function aloneNgProblem(lesson, day, period) {
     }
     if (period >= lo && period <= hi) return "";
   }
-  return "二人きり対面NGのため、同校舎同時限に他の対面講師か在籍社員が必要です";
+  return reason;
 }
 
 function placementProblem(lesson) {
   return moveProblem(lesson, lesson.date, lesson.period, true);
+}
+
+function studentHasLessonAt(student, day, period) {
+  if (!student) return false;
+  return DATA.some((row) => row.student === student && row.date === day && row.period === period && row.period);
+}
+
+function studentCanAttendSlot(student, day, period, mode) {
+  if (!student) return false;
+  const code = codeAt(CODES.students, student, day, period);
+  if (code === null || code === undefined) return false;
+  if (code === 0) return false;
+  if (mode === "対面" && code === 2) return false;
+  if (mode === "オンライン") return code === 1 || code === 2;
+  return code !== 0;
+}
+
+function isStudentScheduleOpen(student, day, period, mode) {
+  return studentCanAttendSlot(student, day, period, mode) && !studentHasLessonAt(student, day, period);
 }
 
 function swapProblem(left, right) {
@@ -1597,6 +2399,8 @@ function commitMove(lesson, day, period) {
   lesson.period = period;
   retargetLessonLock(beforeKey, lesson);
   state.pick = null;
+  state.slot = null;
+  state.displace = null;
   rebuildMaps();
   renderBoard();
   saveMove(lesson, fromDate, fromPeriod);
@@ -1628,26 +2432,21 @@ function commitSwap(left, right) {
   retargetLessonLock(leftKey, left);
   retargetLessonLock(rightKey, right);
   state.pick = null;
+  state.slot = null;
   rebuildMaps();
   renderBoard();
   saveSwap(left, leftFrom, right, rightFrom);
 }
 
-function commitDelete(lesson) {
-  const note = document.getElementById("move-note");
-  if (!canEdit()) {
-    note.textContent = "編集権限がありません";
-    return;
-  }
-  if (lesson.kind !== "非常勤個別" && lesson.kind !== "常勤個別") {
-    note.textContent = "このコマは削除できません";
-    return;
-  }
+function lessonLabel(lesson) {
+  const who = lesson.student || lesson.teacher || "";
+  const subject = subjectLine(lesson) || lesson.subject || "授業";
+  return who ? who + " の " + subject : subject;
+}
+function removeLessonLocal(lesson) {
+  if (lesson.kind !== "非常勤個別" && lesson.kind !== "常勤個別") return "このコマは削除できません";
   const locked = lockReason(lesson);
-  if (locked) {
-    note.textContent = locked;
-    return;
-  }
+  if (locked) return locked;
   const key = lessonLockKey(lesson);
   if (key && locks.lessons.has(key)) {
     locks.lessons.delete(key);
@@ -1655,11 +2454,201 @@ function commitDelete(lesson) {
   }
   const index = DATA.indexOf(lesson);
   if (index >= 0) DATA.splice(index, 1);
+  return "";
+}
+function displaceOptionCount(lesson) {
+  if (!lesson) return 0;
+  const rows = source().get(state.name) || [];
+  const holidays = new Set(rows.filter((row) => row.kind === "公休").map((row) => row.date));
+  let count = 0;
+  for (const day of eachDay()) {
+    if (holidays.has(day)) continue;
+    for (let period = 1; period <= 8; period += 1) {
+      if (lesson.date === day && lesson.period === period) continue;
+      if (!moveProblem(lesson, day, period)) count += 1;
+    }
+  }
+  return count;
+}
+function canDisplaceTo(day, period) {
+  if (!state.edit || !state.displace) return false;
+  if (state.displace.date === day && state.displace.period === period) return false;
+  return !moveProblem(state.displace, day, period);
+}
+function commitDisplace(day, period) {
+  const note = document.getElementById("move-note");
+  const lesson = state.displace;
+  if (!canEdit() || !state.edit || !lesson) return;
+  if (!canDisplaceTo(day, period)) {
+    note.textContent = moveProblem(lesson, day, period) || "そこには退避できません";
+    return;
+  }
+  const fromDate = lesson.date;
+  const fromPeriod = lesson.period;
+  const beforeKey = lessonLockKey(lesson);
+  lesson.date = day;
+  lesson.period = period;
+  retargetLessonLock(beforeKey, lesson);
+  state.displace = null;
+  rebuildMaps();
+  renderPeople();
+  renderBoard();
+  saveMove(lesson, fromDate, fromPeriod);
+  const action = state.tool === "add" ? "追加" : "移動";
+  note.textContent = "空いた赤枠をクリックすると" + action + "します";
+}
+function offerDisplaceOrReplace(target) {
+  const note = document.getElementById("move-note");
+  if (target.kind !== "非常勤個別" && target.kind !== "常勤個別") {
+    note.textContent = "このコマは退避できません";
+    return;
+  }
+  const locked = lockReason(target);
+  if (locked) {
+    note.textContent = locked;
+    return;
+  }
+  if (state.displace === target) {
+    state.displace = null;
+    renderBoard();
+    return;
+  }
+  if (displaceOptionCount(target) > 0) {
+    state.displace = target;
+    state.slot = null;
+    renderBoard();
+    return;
+  }
+  if (state.tool === "add") confirmReplaceAdd(target);
+  else if (state.tool === "move" && state.pick) confirmReplaceMove(state.pick, target);
+}
+function confirmReplaceMove(lesson, target) {
+  const note = document.getElementById("move-note");
+  if (!canEdit() || !state.edit || state.tool !== "move") {
+    note.textContent = "移動するときは編集を押してください";
+    return;
+  }
+  if (!lesson || !target || lesson === target) return;
+  if (target.kind !== "非常勤個別" && target.kind !== "常勤個別") {
+    note.textContent = "このコマは削除できません";
+    return;
+  }
+  const locked = lockReason(target);
+  if (locked) {
+    note.textContent = locked;
+    return;
+  }
+  if (!window.confirm(lessonLabel(target) + " を削除して移動しますか？")) return;
+  const day = target.date;
+  const period = target.period;
+  const removed = removeLessonLocal(target);
+  if (removed) {
+    note.textContent = removed;
+    return;
+  }
+  const problem = moveProblem(lesson, day, period);
+  if (problem) {
+    DATA.push(target);
+    rebuildMaps();
+    renderBoard();
+    note.textContent = problem;
+    return;
+  }
+  const fromDate = lesson.date;
+  const fromPeriod = lesson.period;
+  const beforeKey = lessonLockKey(lesson);
+  lesson.date = day;
+  lesson.period = period;
+  retargetLessonLock(beforeKey, lesson);
   state.pick = null;
+  state.slot = null;
+  rebuildMaps();
+  renderPeople();
+  renderBoard();
+  saveDelete(target);
+  saveMove(lesson, fromDate, fromPeriod);
+}
+function confirmReplaceAdd(target) {
+  const note = document.getElementById("move-note");
+  const error = document.getElementById("add-error");
+  if (!canEdit() || !state.edit || state.tool !== "add") {
+    error.textContent = "新規モードで追加してください";
+    return;
+  }
+  const draft = addDraftLesson();
+  if (!draft) {
+    error.textContent = "講師・生徒・科目を入れてください";
+    return;
+  }
+  if (target.kind !== "非常勤個別" && target.kind !== "常勤個別") {
+    note.textContent = "このコマは削除できません";
+    return;
+  }
+  const locked = lockReason(target);
+  if (locked) {
+    note.textContent = locked;
+    return;
+  }
+  if (personLocked("teacher", draft.teacher) || personLocked("student", draft.student)) {
+    error.textContent = "ロック中の講師か生徒には追加できません";
+    return;
+  }
+  if (!window.confirm(lessonLabel(target) + " を削除して新規追加しますか？")) return;
+  const day = target.date;
+  const period = target.period;
+  const removed = removeLessonLocal(target);
+  if (removed) {
+    note.textContent = removed;
+    return;
+  }
+  const lesson = draftLessonAt(draft, day, period);
+  const problem = placementProblem(lesson);
+  if (problem) {
+    DATA.push(target);
+    rebuildMaps();
+    renderBoard();
+    error.textContent = problem;
+    note.textContent = problem;
+    return;
+  }
+  DATA.push(lesson);
+  error.textContent = "";
+  if (state.mode === "teacher") state.name = lesson.teacher;
+  else state.name = lesson.student;
+  rebuildMaps();
+  renderPeople();
+  renderBoard();
+  note.textContent = "";
+  saveDelete(target);
+  saveAdd(lesson);
+}
+function commitDelete(lesson) {
+  const note = document.getElementById("move-note");
+  if (!canEdit()) {
+    note.textContent = "編集権限がありません";
+    return;
+  }
+  if (!state.edit || state.tool !== "delete") {
+    note.textContent = "削除するときは削除を押してください";
+    return;
+  }
+  if (!window.confirm(lessonLabel(lesson) + " を削除しますか？")) return;
+  const removed = removeLessonLocal(lesson);
+  if (removed) {
+    note.textContent = removed;
+    return;
+  }
+  state.pick = null;
+  state.slot = null;
   rebuildMaps();
   renderPeople();
   renderBoard();
   saveDelete(lesson);
+}
+function canDeleteTarget(item) {
+  if (!state.edit || state.tool !== "delete" || state.pick !== item) return false;
+  if (item.kind !== "非常勤個別" && item.kind !== "常勤個別") return false;
+  return !lessonLocked(item);
 }
 
 function bindDrop(cell, day, period) {
@@ -1693,6 +2682,8 @@ function bindDrop(cell, day, period) {
     lesson.date = day;
     lesson.period = period;
     retargetLessonLock(beforeKey, lesson);
+    state.pick = null;
+    state.slot = null;
     rebuildMaps();
     renderBoard();
     note.textContent = "";
@@ -1712,13 +2703,18 @@ function fillCell(cell, items) {
         (state.mode === "teacher" && group && groupIncludesStudent(item, state.focus)));
     if (focused) card.classList.add("on");
     if (state.pick === item) card.classList.add("picked");
+    if (state.displace === item) card.classList.add("displacing");
     if (canSwapWith(item)) card.classList.add("can-swap");
+    if (canFillSlot(item)) card.classList.add("can-fill");
+    if (canDeleteTarget(item)) card.classList.add("can-delete");
     if (lessonLocked(item)) card.classList.add("locked");
     if (!group) {
       const who = state.mode === "teacher" ? item.student : item.teacher;
       if (who) {
         const line = document.createElement("div");
-        line.className = "who";
+        line.className =
+          "who" +
+          (state.mode === "teacher" && studentHasShortLessons(who, state.name) ? " short-lessons" : "");
         line.textContent = who;
         const movable =
           canEdit() &&
@@ -1733,6 +2729,7 @@ function fillCell(cell, items) {
             dragMoved = true;
             dragging = item;
             state.pick = item;
+            state.slot = null;
             event.stopPropagation();
             event.dataTransfer.effectAllowed = "move";
             event.dataTransfer.setData("text/plain", who);
@@ -1772,20 +2769,72 @@ function fillCell(cell, items) {
           return;
         }
         if (state.edit && canEdit()) {
+          if (!state.tool) {
+            if (item.kind !== "非常勤個別" && item.kind !== "常勤個別") {
+              document.getElementById("move-note").textContent = "このコマは変更できません";
+              return;
+            }
+            if (lessonLocked(item)) {
+              document.getElementById("move-note").textContent = lockReason(item);
+              return;
+            }
+            state.pick = state.pick === item ? null : item;
+            state.slot = null;
+            state.displace = null;
+            renderBoard();
+            return;
+          }
           if (state.tool === "add") {
+            if (
+              state.mode === "teacher" &&
+              addDraftLesson() &&
+              (item.kind === "非常勤個別" || item.kind === "常勤個別")
+            ) {
+              offerDisplaceOrReplace(item);
+              return;
+            }
             document.getElementById("move-note").textContent = "新規は赤枠の空きコマをクリックしてください";
             return;
           }
           if (state.tool === "delete") {
+            if (item.kind !== "非常勤個別" && item.kind !== "常勤個別") {
+              document.getElementById("move-note").textContent = "このコマは削除できません";
+              return;
+            }
+            if (lessonLocked(item)) {
+              document.getElementById("move-note").textContent = lockReason(item);
+              return;
+            }
+            if (state.pick !== item) {
+              state.pick = item;
+              state.slot = null;
+              renderBoard();
+              return;
+            }
             commitDelete(item);
             return;
           }
           if (item.kind !== "非常勤個別" && item.kind !== "常勤個別") {
-            document.getElementById("move-note").textContent = "このコマは動かせません";
+            document.getElementById("move-note").textContent = "このコマはコピー・移動できません";
+            return;
+          }
+          if (state.tool === "copy") {
+            state.pick = state.pick === item ? null : item;
+            state.slot = null;
+            renderBoard();
             return;
           }
           if (lessonLocked(item)) {
             document.getElementById("move-note").textContent = lockReason(item);
+            return;
+          }
+          if (state.slot) {
+            const problem = moveProblem(item, state.slot.date, state.slot.period);
+            if (problem) {
+              document.getElementById("move-note").textContent = problem;
+              return;
+            }
+            commitMove(item, state.slot.date, state.slot.period);
             return;
           }
           if (state.pick && lessonLocked(state.pick)) {
@@ -1794,7 +2843,13 @@ function fillCell(cell, items) {
           }
           if (!state.pick || state.pick === item) {
             state.pick = state.pick === item ? null : item;
+            state.slot = null;
+            state.displace = null;
             renderBoard();
+            return;
+          }
+          if (state.mode === "teacher") {
+            offerDisplaceOrReplace(item);
             return;
           }
           commitSwap(state.pick, item);
@@ -1804,6 +2859,7 @@ function fillCell(cell, items) {
           if (state.mode === "student") {
             if (state.focus === item.teacher) showTeacher(item.teacher);
             else {
+              if (!confirmLeaveAttrIfNeeded(state.mode, state.name, item.teacher || "")) return;
               state.focus = item.teacher || "";
               renderBoard();
             }
@@ -1817,10 +2873,12 @@ function fillCell(cell, items) {
           return;
         }
         if (state.focus) {
+          if (!confirmLeaveAttrIfNeeded(state.mode, state.name, "")) return;
           state.focus = "";
           renderBoard();
           return;
         }
+        if (!confirmLeaveAttrIfNeeded(state.mode, state.name, focusName)) return;
         state.focus = focusName;
         renderBoard();
       });
@@ -1851,7 +2909,13 @@ function renderBoard() {
     if (!byCell.has(key)) byCell.set(key, []);
     byCell.get(key).push(row);
   }
-  const markedStudent = state.mode === "student" ? state.name : (state.pick ? state.pick.student : state.focus);
+  const addDraft = state.tool === "add" ? addDraftLesson() : null;
+  const addStudentName = state.tool === "add"
+    ? (document.getElementById("add-student").value.trim() || (addDraft && addDraft.student) || "")
+    : "";
+  const markedStudent = state.mode === "student"
+    ? state.name
+    : (state.pick ? state.pick.student : (addStudentName || state.focus));
   const markedTeacher = state.mode === "teacher" ? state.name : (state.pick ? state.pick.teacher : state.focus);
   const studentMarks = new Set(markedStudent ? (CLOSED.students[markedStudent] || []) : []);
   const teacherMarks = new Set(markedTeacher ? (CLOSED.teachers[markedTeacher] || []) : []);
@@ -1878,28 +2942,90 @@ function renderBoard() {
       const slotKey = day + "|" + period;
       const closed = studentMarks.has(slotKey) || teacherMarks.has(slotKey);
       const items = byCell.get(slotKey) || [];
-      const draft = state.tool === "add" ? addDraftLesson() : null;
+      const draft = addDraft;
+      const canDisplace =
+        state.edit && state.displace && !items.length && !off && canDisplaceTo(day, period);
       const canPlaceMove =
-        state.edit && state.tool === "move" && state.pick && !items.length && !moveProblem(state.pick, day, period);
+        state.edit &&
+        !state.displace &&
+        state.tool === "move" &&
+        state.pick &&
+        !items.length &&
+        !moveProblem(state.pick, day, period);
+      const canPlaceCopy =
+        state.edit &&
+        !state.displace &&
+        state.tool === "copy" &&
+        state.pick &&
+        !items.length &&
+        !off &&
+        !placementProblem(draftLessonAt(state.pick, day, period));
+      const slotPicked =
+        state.edit &&
+        state.tool === "move" &&
+        state.slot &&
+        state.slot.date === day &&
+        state.slot.period === period &&
+        !items.length;
       const canPlaceAdd =
         state.edit &&
+        !state.displace &&
         state.tool === "add" &&
         draft &&
         !items.length &&
         !off &&
         !placementProblem(draftLessonAt(draft, day, period));
+      const studentOpen =
+        state.edit &&
+        !state.displace &&
+        state.mode === "teacher" &&
+        state.tool === "add" &&
+        Boolean(addStudentName) &&
+        !off &&
+        isStudentScheduleOpen(addStudentName, day, period, draft ? draft.mode : "");
+      const addBlocked =
+        state.edit &&
+        !state.displace &&
+        state.mode === "teacher" &&
+        state.tool === "add" &&
+        draft &&
+        !items.length &&
+        !canPlaceAdd &&
+        !studentOpen &&
+        Boolean(placementProblem(draftLessonAt(draft, day, period)));
       cell.className =
         "cell" +
         (off ? " off" : "") +
         (closed ? " closed" : "") +
-        (canPlaceMove || canPlaceAdd ? " can-move" : "");
+        (addBlocked ? " add-blocked" : "") +
+        (studentOpen ? " student-open" : "") +
+        (canPlaceMove || canPlaceAdd || canPlaceCopy ? " can-move" : "") +
+        (canDisplace ? " can-displace" : "") +
+        (slotPicked ? " slot-pick" : "");
       fillCell(cell, items);
       bindDrop(cell, day, period);
       cell.addEventListener("click", (event) => {
         if (!canEdit() || !state.edit || cell.querySelector(".card")) return;
+        if (state.displace) {
+          event.stopPropagation();
+          commitDisplace(day, period);
+          return;
+        }
         if (state.tool === "move" && state.pick) {
           event.stopPropagation();
           commitMove(state.pick, day, period);
+          return;
+        }
+        if (state.tool === "move" && !state.pick) {
+          event.stopPropagation();
+          if (state.slot && state.slot.date === day && state.slot.period === period) state.slot = null;
+          else state.slot = { date: day, period };
+          renderBoard();
+          return;
+        }
+        if (state.tool === "copy" && state.pick) {
+          event.stopPropagation();
+          commitCopy(day, period);
           return;
         }
         if (state.tool === "add") {
@@ -1920,18 +3046,9 @@ function renderBoard() {
   const personIndex = list.indexOf(state.name);
   document.getElementById("prev-person").disabled = personIndex <= 0;
   document.getElementById("next-person").disabled = personIndex < 0 || personIndex >= list.length - 1;
-  const lessons = lessonRows(state.name);
-  const offs = (source().get(state.name) || []).filter((row) => row.kind === "公休").length;
-  const bits = [state.name, "授業 " + lessons.length];
-  const shownSubjects = subjectsOf(state.name);
-  if (shownSubjects.length) bits.push(shownSubjects.join("・"));
-  if (state.mode === "teacher") bits.push("公休 " + offs + "日");
-  if (state.focus) bits.push(state.focus + " を強調");
-  document.getElementById("stats").textContent = bits.filter(Boolean).join("　");
+  syncPersonNav();
   const note = document.getElementById("move-note");
   if (state.edit && canEdit()) note.textContent = editNote();
-  else if (state.focus && !canEdit()) note.textContent = "閲覧のみです。移動はできません";
-  else if (state.focus) note.textContent = "移動するときは編集を押してください";
   else if (personLocked(state.mode, state.name)) note.textContent = state.name + " はロック中です。コマは動かせません";
   else note.textContent = "";
   const clear = document.getElementById("clear-focus");
@@ -1947,10 +3064,22 @@ function renderBoard() {
   syncAddPanel();
   syncAttrOpen();
   renderRequest();
+  syncStudentMessage();
 }
 
+function studentAttrsFor(name) {
+  if (!name) return null;
+  if (STUDENT_ATTRS[name]) return STUDENT_ATTRS[name];
+  // 時間割と属性で空白（全角／半角）が違うときも同じ生徒とみなす
+  const want = compactName(name);
+  if (!want) return null;
+  for (const [key, row] of Object.entries(STUDENT_ATTRS)) {
+    if (compactName(key) === want) return row;
+  }
+  return null;
+}
 function attrsComplete(name) {
-  const row = STUDENT_ATTRS[name];
+  const row = studentAttrsFor(name);
   return Boolean(row && row.complete);
 }
 function attrTargetStudent() {
@@ -1961,8 +3090,32 @@ function attrTargetStudent() {
 function canEditAttrs(name) {
   if (!name || !session) return false;
   if (!LOGINS.length) return true;
-  if (session.canEdit) return true;
-  return assignedStudents(session.name).has(name);
+  if (session.canEdit || session.canSaveAttrs) return true;
+  return visibleStudents(session.name).has(name);
+}
+function attrPanelOpen() {
+  return Boolean(attrStudent) && !document.getElementById("attr-panel").hidden;
+}
+function attrFormDirty() {
+  if (!attrPanelOpen() || !attrBaseline) return false;
+  return JSON.stringify(collectAttrForm()) !== attrBaseline;
+}
+function proposedAttrTarget(mode, name, focus) {
+  if (mode === "student" && name) return name;
+  if (mode === "teacher" && focus) return focus;
+  return "";
+}
+function confirmLeaveAttrIfNeeded(mode, name, focus) {
+  if (!attrPanelOpen()) return true;
+  const next = proposedAttrTarget(mode, name, focus);
+  if (attrStudent === next) return true;
+  if (attrSaving) {
+    window.alert("保存中なので待ってください");
+    return false;
+  }
+  if (attrFormDirty() && !window.confirm("保存していませんがよいですか？")) return false;
+  closeAttrPanel();
+  return true;
 }
 function syncAttrOpen() {
   const button = document.getElementById("attr-open");
@@ -1970,7 +3123,8 @@ function syncAttrOpen() {
   const show = Boolean(target && canEditAttrs(target));
   button.hidden = !show;
   button.textContent = target ? target + " の属性を編集" : "属性を編集";
-  if (!show && !document.getElementById("attr-panel").hidden && attrStudent !== target) {
+  // 別の生徒へ移ったら属性編集は閉じる（前の生徒のフォームが残らないように）
+  if (!document.getElementById("attr-panel").hidden && attrStudent !== target) {
     closeAttrPanel();
   }
 }
@@ -1996,20 +3150,50 @@ function ensureAttrNg() {
     box.append(label);
   }
 }
+function requestTeachersOf(student) {
+  const found = [];
+  const seen = new Set();
+  for (const line of REQUESTS[student] || []) {
+    const teacher = String(line.teacher || "").trim();
+    if (!teacher || seen.has(teacher)) continue;
+    seen.add(teacher);
+    found.push(teacher);
+  }
+  return found;
+}
+function fillAloneNgTeachers(student, selected) {
+  const box = document.getElementById("attr-alone-ng");
+  const empty = document.getElementById("attr-alone-ng-empty");
+  box.replaceChildren();
+  const teachers = requestTeachersOf(student);
+  const checked = new Set(selected || []);
+  empty.hidden = teachers.length > 0;
+  for (const teacher of teachers) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = teacher;
+    input.checked = checked.has(teacher);
+    label.append(input, document.createTextNode(teacher));
+    box.append(label);
+  }
+}
 function openAttrPanel(name) {
   if (!canEditAttrs(name)) return;
   attrStudent = name;
   ensureAttrNg();
-  const data = STUDENT_ATTRS[name] || {
+  const data = studentAttrsFor(name) || {
     maxConsecutive: "",
     maxPerDay: "",
-    campusMove: "なし",
-    mixedMode: "なし",
+    campusMove: "",
+    mixedMode: "",
     ngSubjects: [],
+    aloneNgTeachers: [],
     deadline: "",
     deadlineStrength: "",
-    maxGap: "1",
+    maxGap: "",
     attendance: "ほどほど",
+    allowShift: "",
     complete: false,
   };
   document.getElementById("attr-title").textContent = name + " の属性";
@@ -2025,19 +3209,31 @@ function openAttrPanel(name) {
     String(data.maxPerDay || ""),
     "未記入（→2）"
   );
-  fillSelect(document.getElementById("attr-campus"), ATTR_YES_NO, data.campusMove || "なし");
-  fillSelect(document.getElementById("attr-mixed"), ATTR_YES_NO, data.mixedMode || "なし");
+  fillBlankSelect(
+    document.getElementById("attr-campus"),
+    ["", ...ATTR_YES_NO],
+    data.campusMove || "",
+    "未記入（→なし）"
+  );
+  fillBlankSelect(
+    document.getElementById("attr-mixed"),
+    ["", ...ATTR_YES_NO],
+    data.mixedMode || "",
+    "未記入（→なし）"
+  );
   const ng = new Set(data.ngSubjects || []);
   for (const input of document.querySelectorAll("#attr-ng input")) {
     input.checked = ng.has(input.value);
   }
+  fillAloneNgTeachers(name, data.aloneNgTeachers || []);
   document.getElementById("attr-deadline").value = data.deadline || "";
   fillBlankSelect(
     document.getElementById("attr-strength"),
     ATTR_STRENGTH,
-    data.deadlineStrength || "",
+    data.deadline ? (data.deadlineStrength || "") : "",
     "（未設定）"
   );
+  syncAttrStrengthVisibility();
   fillBlankSelect(
     document.getElementById("attr-gap"),
     ["", "0", "1", "2", "3", "4", "5", "6"],
@@ -2049,63 +3245,122 @@ function openAttrPanel(name) {
     ATTR_ATTENDANCE,
     ATTR_ATTENDANCE.includes(data.attendance) ? data.attendance : "ほどほど"
   );
-  document.getElementById("attr-error").textContent = "";
+  document.getElementById("attr-notes").value = data.notes || "";
+  setAttrStatus("", "");
+  syncAttrMessage(name);
   document.getElementById("attr-panel").hidden = false;
+  attrBaseline = JSON.stringify(collectAttrForm());
+  attrSaving = false;
+}
+function syncAttrStrengthVisibility() {
+  const deadline = document.getElementById("attr-deadline").value;
+  const wrap = document.getElementById("attr-strength-wrap");
+  const show = Boolean(deadline);
+  wrap.hidden = !show;
+  if (!show) document.getElementById("attr-strength").value = "";
 }
 function closeAttrPanel() {
   attrStudent = "";
+  attrBaseline = "";
+  attrSaving = false;
   document.getElementById("attr-panel").hidden = true;
-  document.getElementById("attr-error").textContent = "";
+  setAttrStatus("", "");
+  syncAttrMessage("");
+}
+function syncAttrMessage(name) {
+  const box = document.getElementById("attr-message");
+  const body = document.getElementById("attr-message-text");
+  const text = formatSurveyMessage(surveyMessageOf(name));
+  if (!text) {
+    box.hidden = true;
+    body.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  body.textContent = text;
 }
 function collectAttrForm() {
   const ng = [];
   for (const input of document.querySelectorAll("#attr-ng input:checked")) ng.push(input.value);
+  const aloneWrap = document.getElementById("attr-alone-ng-wrap");
+  const aloneHidden = !aloneWrap || aloneWrap.hidden;
+  const alone = [];
+  if (aloneHidden) {
+    // UI非表示中は既存値を維持（空配列で消さない）
+    for (const name of (studentAttrsFor(attrStudent) || {}).aloneNgTeachers || []) {
+      if (name) alone.push(name);
+    }
+  } else {
+    for (const input of document.querySelectorAll("#attr-alone-ng input:checked")) alone.push(input.value);
+  }
   return {
     maxConsecutive: document.getElementById("attr-consecutive").value,
     maxPerDay: document.getElementById("attr-daily").value,
     campusMove: document.getElementById("attr-campus").value,
     mixedMode: document.getElementById("attr-mixed").value,
     ngSubjects: ng,
+    aloneNgTeachers: alone,
     deadline: document.getElementById("attr-deadline").value,
-    deadlineStrength: document.getElementById("attr-strength").value,
+    deadlineStrength: document.getElementById("attr-deadline").value
+      ? document.getElementById("attr-strength").value
+      : "",
     maxGap: document.getElementById("attr-gap").value,
     attendance: document.getElementById("attr-attendance").value,
+    // HTMLでは編集しない。シート既存値を維持する
+    allowShift: (studentAttrsFor(attrStudent) || {}).allowShift || "",
+    notes: document.getElementById("attr-notes").value,
   };
 }
-function saveAttrs(complete) {
+function setAttrStatus(text, kind) {
   const error = document.getElementById("attr-error");
+  error.textContent = text || "";
+  error.classList.toggle("is-ok", kind === "ok");
+  error.classList.toggle("is-busy", kind === "busy");
+}
+function saveAttrs() {
   if (!attrStudent) {
-    error.textContent = "生徒が選ばれていません";
+    setAttrStatus("生徒が選ばれていません", "error");
     return;
   }
   if (!canEditAttrs(attrStudent)) {
-    error.textContent = "この生徒の属性は編集できません";
+    setAttrStatus("この生徒の属性は編集できません", "error");
     return;
   }
-  error.textContent = complete ? "入力完了を保存しています…" : "保存しています…";
+  if (attrSaving) {
+    window.alert("保存中なので待ってください");
+    return;
+  }
+  attrSaving = true;
+  setAttrStatus("入力完了として保存しています…", "busy");
   fetch("/attrs", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       student: attrStudent,
       attrs: collectAttrForm(),
-      complete: Boolean(complete),
+      complete: true,
       editor: editorAuth(),
     }),
   })
     .then((response) => response.json().then((data) => ({ ok: response.ok, data })))
     .then(({ ok, data }) => {
       if (!ok || data.reason) {
-        error.textContent = data.reason || "保存できませんでした";
+        attrSaving = false;
+        setAttrStatus(data.reason || "保存できませんでした", "error");
         return;
       }
       if (data.studentAttrs) STUDENT_ATTRS = data.studentAttrs;
-      error.textContent = data.google || (complete ? "入力完了として保存しました" : "保存しました");
+      if (data.ng) NG = data.ng;
+      attrBaseline = JSON.stringify(collectAttrForm());
+      attrSaving = false;
+      const note = data.google || "入力完了として保存しました";
+      setAttrStatus(note, /Googleシート.*反映/.test(note) ? "ok" : "");
       renderPeople();
       syncAttrOpen();
     })
     .catch(() => {
-      error.textContent = "保存できませんでした。サーバーを確認してください";
+      attrSaving = false;
+      setAttrStatus("保存できませんでした。サーバーを確認してください", "error");
     });
 }
 
@@ -2113,6 +3368,14 @@ function canSwapWith(item) {
   if (!state.edit || state.tool !== "move" || !state.pick || state.pick === item) return false;
   if (item.kind !== "非常勤個別" && item.kind !== "常勤個別") return false;
   return !swapProblem(state.pick, item);
+}
+
+function canFillSlot(item) {
+  if (!state.edit || state.tool !== "move" || !state.slot) return false;
+  if (item.kind !== "非常勤個別" && item.kind !== "常勤個別") return false;
+  if (lessonLocked(item)) return false;
+  if (item.date === state.slot.date && item.period === state.slot.period) return false;
+  return !moveProblem(item, state.slot.date, state.slot.period);
 }
 
 function subjectChoices(current) {
@@ -2140,6 +3403,7 @@ function syncEditProps() {
   const show = Boolean(
     state.edit &&
       canEdit() &&
+      !state.tool &&
       state.pick &&
       (state.pick.kind === "非常勤個別" || state.pick.kind === "常勤個別")
   );
@@ -2254,15 +3518,45 @@ function onEditPropChange() {
 
 function editNote() {
   const nameWord = state.mode === "teacher" ? "生徒名" : "講師名";
-  if (state.tool === "delete") return "削除する授業の" + nameWord + "をクリックしてください";
+  if (state.displace) {
+    return lessonLabel(state.displace) + " の退避先（青枠）をクリックしてください。退避後、空いた赤枠へ置けます";
+  }
+  if (!state.tool) {
+    if (!state.pick) return "授業をクリックしてハイライトすると、科目・形態・校舎を変えられます";
+    const who = state.pick.student || state.pick.teacher;
+    const subject = state.pick.subject || "授業";
+    return who + " の " + subject + " をハイライト中。右のリストで科目・形態・校舎を変えられます";
+  }
+  if (state.tool === "delete") {
+    if (!state.pick) return "削除する授業の" + nameWord + "をクリックしてハイライトしてください";
+    return "赤枠の授業をもう一度クリックすると、確認のうえ削除します";
+  }
   if (state.tool === "add") {
     if (!addDraftLesson()) return "新規の講師・生徒・科目などを入れてください。置けるマスが赤枠になります";
+    if (state.mode === "teacher") {
+      return "緑枠は生徒の空き希望（未配置）。その上の授業をクリックしてどかすか、赤枠の空きへ追加できます";
+    }
     return "赤枠の空きコマをクリックすると、そこに追加します";
   }
-  if (!state.pick) return "移動する授業の" + nameWord + "をクリックしてください";
+  if (state.tool === "copy") {
+    if (!state.pick) return "コピーする授業の" + nameWord + "をクリックしてハイライトしてください";
+    const who = state.pick.student || state.pick.teacher;
+    const subject = state.pick.subject || "授業";
+    return who + " の " + subject + " をコピー中。赤枠の空きコマをクリックすると同じ設定で追加します";
+  }
+  if (state.slot) {
+    const label = state.slot.date.slice(5).replace("-", "/") + " " + state.slot.period + "限";
+    return label + " の空きコマを選んでいます。赤枠の" + nameWord + "をクリックすると、そこに移動します";
+  }
+  if (!state.pick) {
+    return "移動する授業の" + nameWord + "をクリックしてハイライトしてください";
+  }
   const who = state.pick.student || state.pick.teacher;
   const subject = state.pick.subject || "授業";
-  return who + " の " + subject + " を選んでいます。右のリストで科目・形態・校舎を変えられます";
+  if (state.mode === "teacher") {
+    return who + " の " + subject + " をハイライト中。赤枠へ移動、または他の生徒のコマで入れ替えできます";
+  }
+  return who + " の " + subject + " をハイライト中。赤枠の空きコマをクリックすると移動します";
 }
 function teacherNameList() {
   const names = new Set(ROSTER.teachers || []);
@@ -2293,6 +3587,46 @@ function fillDatalist(listId, values) {
 function kindForTeacher(teacher) {
   const kinds = ROSTER.teacherKinds || {};
   return kinds[teacher] || "常勤個別";
+}
+function homeCampus(studentName) {
+  const table = ROSTER.studentCampuses || {};
+  const direct = table[studentName];
+  if (direct && direct.length) return direct[0];
+  const compact = compactName(studentName);
+  if (!compact) return "";
+  for (const [name, list] of Object.entries(table)) {
+    if (compactName(name) === compact && list && list.length) return list[0];
+  }
+  return "";
+}
+function readAddDraft() {
+  try {
+    return JSON.parse(localStorage.getItem(ADD_DRAFT_KEY) || "null");
+  } catch (error) {
+    return null;
+  }
+}
+function writeAddDraft() {
+  const payload = {
+    teacher: document.getElementById("add-teacher").value.trim(),
+    student: document.getElementById("add-student").value.trim(),
+    subject: document.getElementById("add-subject").value.trim(),
+    mode: document.getElementById("add-mode").value,
+    campus: document.getElementById("add-campus").value,
+  };
+  localStorage.setItem(ADD_DRAFT_KEY, JSON.stringify(payload));
+}
+function fillAddCampus(preferred) {
+  const choice = preferred || CAMPUSES[0] || "";
+  const campuses = campusChoices(choice);
+  if (!campuses.includes("")) campuses.unshift("");
+  fillSelect(document.getElementById("add-campus"), campuses, choice);
+}
+function syncAddCampusFromStudent() {
+  const student = document.getElementById("add-student").value.trim();
+  const home = homeCampus(student);
+  if (!home) return;
+  fillAddCampus(home);
 }
 function addDraftLesson() {
   const teacher = document.getElementById("add-teacher").value.trim();
@@ -2327,16 +3661,22 @@ function draftLessonAt(draft, day, period) {
 function prepareAddPanel() {
   fillDatalist("add-teacher-list", teacherNameList());
   fillDatalist("add-student-list", studentNameList());
-  fillSelect(document.getElementById("add-subject"), SUBJECTS, SUBJECTS[0]);
-  fillSelect(document.getElementById("add-mode"), MODES, "対面");
-  const campuses = campusChoices(CAMPUSES[0] || "");
-  if (!campuses.includes("")) campuses.unshift("");
-  fillSelect(document.getElementById("add-campus"), campuses, CAMPUSES[0] || "");
+  const saved = readAddDraft() || {};
   const teacherInput = document.getElementById("add-teacher");
   const studentInput = document.getElementById("add-student");
-  teacherInput.value = state.mode === "teacher" ? state.name || "" : state.focus || "";
-  studentInput.value = state.mode === "student" ? state.name || "" : state.focus || "";
+  teacherInput.value =
+    state.mode === "teacher" ? state.name || "" : saved.teacher || state.focus || "";
+  studentInput.value =
+    state.mode === "student" ? state.name || "" : saved.student || state.focus || "";
+  const subject = saved.subject && SUBJECTS.includes(saved.subject) ? saved.subject : SUBJECTS[0];
+  const mode = saved.mode && MODES.includes(saved.mode) ? saved.mode : "対面";
+  fillSelect(document.getElementById("add-subject"), SUBJECTS, subject);
+  fillSelect(document.getElementById("add-mode"), MODES, mode);
+  const student = studentInput.value.trim();
+  const campus = homeCampus(student) || saved.campus || CAMPUSES[0] || "";
+  fillAddCampus(campus);
   document.getElementById("add-error").textContent = "";
+  writeAddDraft();
 }
 function syncAddPanel() {
   const panel = document.getElementById("add-panel");
@@ -2347,20 +3687,25 @@ function syncAddPanel() {
     return;
   }
   document.getElementById("add-hint").textContent = addDraftLesson()
-    ? "赤枠の空きコマをクリックすると追加します"
+    ? (state.mode === "teacher"
+      ? "緑枠＝生徒の空き希望。赤枠＝今すぐ追加できるマス"
+      : "赤枠の空きコマをクリックすると追加します")
     : "内容を入れると、置けるマスが赤枠になります";
 }
 function setEditTool(tool) {
-  state.tool = tool;
-  state.pick = null;
-  document.getElementById("edit-move").className = tool === "move" ? "on" : "";
-  document.getElementById("edit-delete").className = tool === "delete" ? "on" : "";
-  document.getElementById("edit-add").className = tool === "add" ? "on" : "";
-  if (tool === "add") prepareAddPanel();
+  state.tool = state.tool === tool ? "" : tool;
+  state.slot = null;
+  state.displace = null;
+  if (state.tool === "add") state.pick = null;
+  document.getElementById("edit-move").className = state.tool === "move" ? "on" : "";
+  document.getElementById("edit-copy").className = state.tool === "copy" ? "on" : "";
+  document.getElementById("edit-delete").className = state.tool === "delete" ? "on" : "";
+  document.getElementById("edit-add").className = state.tool === "add" ? "on" : "";
+  if (state.tool === "add") prepareAddPanel();
   syncAddPanel();
   renderBoard();
 }
-function saveAdd(lesson) {
+function saveAdd(lesson, doneMessage) {
   const generation = ++saveGeneration;
   const note = document.getElementById("move-note");
   const spec = {
@@ -2382,7 +3727,7 @@ function saveAdd(lesson) {
     body: JSON.stringify(spec),
   }).then((response) => {
     if (!response.ok) return response.json().then((body) => Promise.reject(new Error(body.reason || "保存できませんでした")));
-    if (generation === saveGeneration) note.textContent = "コマを追加しました";
+    if (generation === saveGeneration) note.textContent = doneMessage || "コマを追加しました";
   }).catch((error) => {
     if (error instanceof TypeError) {
       note.textContent = "画面上では追加しました。保存サーバーが止まっているので、再読み込みすると戻ります。";
@@ -2396,6 +3741,37 @@ function saveAdd(lesson) {
     renderBoard();
     note.textContent = error.message || String(error);
   });
+}
+function commitCopy(day, period) {
+  const note = document.getElementById("move-note");
+  if (!canEdit() || !state.edit || state.tool !== "copy") {
+    note.textContent = "コピーモードで追加してください";
+    return;
+  }
+  if (!state.pick) {
+    note.textContent = "先にコピー元の授業をクリックしてください";
+    return;
+  }
+  if (state.pick.kind !== "非常勤個別" && state.pick.kind !== "常勤個別") {
+    note.textContent = "このコマはコピーできません";
+    return;
+  }
+  if (personLocked("teacher", state.pick.teacher) || personLocked("student", state.pick.student)) {
+    note.textContent = "ロック中の講師か生徒にはコピーできません";
+    return;
+  }
+  const lesson = draftLessonAt(state.pick, day, period);
+  const problem = placementProblem(lesson);
+  if (problem) {
+    note.textContent = problem;
+    return;
+  }
+  DATA.push(lesson);
+  rebuildMaps();
+  renderPeople();
+  renderBoard();
+  note.textContent = "";
+  saveAdd(lesson, "コピーを追加しました");
 }
 function commitAdd(day, period) {
   const note = document.getElementById("move-note");
@@ -2459,6 +3835,27 @@ function placedLines(student) {
     return compareName(a.teacher, b.teacher);
   });
 }
+function peopleShortTeacher() {
+  if (state.mode === "teacher" && state.name) return state.name;
+  if (session && session.name && teacherEntries.has(session.name)) return session.name;
+  return "";
+}
+function studentShortCount(student, teacher) {
+  const lines = REQUESTS[student] || [];
+  if (!lines.length) return 0;
+  const placedMap = new Map(placedLines(student).map((line) => [requestLineKey(line), line]));
+  let short = 0;
+  for (const want of lines) {
+    if (teacher && want.teacher !== teacher) continue;
+    const got = placedMap.get(requestLineKey(want)) || { face: 0, online: 0 };
+    short += Math.max(0, (want.face || 0) - (got.face || 0));
+    short += Math.max(0, (want.online || 0) - (got.online || 0));
+  }
+  return short;
+}
+function studentHasShortLessons(student, teacher) {
+  return studentShortCount(student, teacher) > 0;
+}
 function requestLineKey(line) {
   return (line.subject || "") + "|" + (line.teacher || "");
 }
@@ -2478,30 +3875,118 @@ function appendModeCount(parent, label, actual, wanted) {
   else if (have > need) num.className = "count-over";
   parent.append(num);
 }
-function appendRequestBits(box, line, wanted) {
-  const row = document.createElement("span");
-  row.append(document.createTextNode(line.subject || ""));
-  if (line.teacher) row.append(document.createTextNode("　" + line.teacher.split(/\\s+/)[0]));
-  appendModeCount(row, "対面", line.face, wanted ? wanted.face : null);
-  appendModeCount(row, "OL", line.online, wanted ? wanted.online : null);
-  box.append(row);
+function assignedTeachersFor(student, subject) {
+  const bySubject = ASSIGNED_TEACHERS[student] || {};
+  return bySubject[subject] || [];
+}
+function isOutsideRequestTeacher(student, subject, teacher) {
+  if (!student || !teacher) return false;
+  const assigned = assignedTeachersFor(student, subject);
+  if (!assigned.length) return true;
+  const parts = splitTeacherNames(teacher);
+  // 全員が担当内なら青にしない（高田,吉岡 など）
+  return parts.some((part) => !assigned.some((name) => teacherNameMatches(name, part)));
+}
+function teacherShortName(teacher) {
+  return String(teacher || "").trim().split(/\\s+/)[0] || "";
+}
+function appendRequestTeacherName(cell, student, subject, teacher) {
+  const parts = splitTeacherNames(teacher);
+  if (!parts.length) return;
+  const assigned = assignedTeachersFor(student, subject);
+  for (const part of parts) {
+    const short = teacherShortName(part);
+    if (!short) continue;
+    const span = document.createElement("span");
+    span.textContent = "　" + short;
+    const outside =
+      !assigned.length || !assigned.some((name) => teacherNameMatches(name, part));
+    if (outside) span.className = "teacher-outside";
+    cell.append(span);
+  }
+}
+function appendOutsideSurveyTeachers(cell, student, subject, shownTeacher) {
+  const items = OUTSIDE_NOMINATIONS[student] || [];
+  const seen = new Set();
+  if (shownTeacher) seen.add(compactName(shownTeacher));
+  for (const item of items) {
+    if ((item.subject || "") !== (subject || "")) continue;
+    const surveyTeacher = item.surveyTeacher || "";
+    const key = compactName(surveyTeacher);
+    if (!key || seen.has(key)) continue;
+    if (shownTeacher && teacherNameMatches(surveyTeacher, shownTeacher)) continue;
+    seen.add(key);
+    const span = document.createElement("span");
+    span.className = "teacher-outside";
+    span.textContent = "　" + teacherShortName(surveyTeacher);
+    cell.append(span);
+  }
+}
+function appendRequestBits(box, line, wanted, student) {
+  const cell = document.createElement("span");
+  cell.className = "request-cell";
+  cell.append(document.createTextNode(line.subject || ""));
+  appendRequestTeacherName(cell, student || "", line.subject || "", line.teacher || "");
+  if (wanted == null) {
+    appendOutsideSurveyTeachers(cell, student || "", line.subject || "", line.teacher || "");
+  }
+  appendModeCount(cell, "対面", line.face, wanted ? wanted.face : null);
+  appendModeCount(cell, "OL", line.online, wanted ? wanted.online : null);
+  box.append(cell);
+}
+function surveyMessageOf(name) {
+  if (!name) return "";
+  if (STUDENT_MESSAGES[name]) return STUDENT_MESSAGES[name];
+  const compact = compactName(name);
+  for (const [key, text] of Object.entries(STUDENT_MESSAGES)) {
+    if (compactName(key) === compact) return text;
+  }
+  return "";
+}
+function formatSurveyMessage(text) {
+  return String(text || "")
+    .replace(/\\r\\n|\\r|\\n/g, " ")
+    .replace(/[ \\t\\u3000]+/g, " ")
+    .trim();
+}
+function syncStudentMessage() {
+  const box = document.getElementById("student-message");
+  if (state.mode !== "student" || !state.name) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  const text = formatSurveyMessage(surveyMessageOf(state.name));
+  if (!text) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  box.textContent = text;
+}
+function studentGroupRequestTitles(student) {
+  const raw = STUDENT_GROUP_REQUESTS[student] || {};
+  const asList = (value) => (Array.isArray(value) ? value.filter(Boolean) : []);
+  return {
+    group: asList(raw["集団"] || raw.group),
+    small: asList(raw["少人数"] || raw.small),
+  };
 }
 function renderRequest() {
   const box = document.getElementById("request");
   const student = requestStudent();
   const lines = student ? (REQUESTS[student] || []) : [];
   const placed = student ? placedLines(student) : [];
+  const groupTitles = student ? studentGroupRequestTitles(student) : { group: [], small: [] };
+  const groupTotal = groupTitles.group.length + groupTitles.small.length;
   box.replaceChildren();
-  if (!student || (!lines.length && !placed.length)) {
+  box.style.removeProperty("--request-cols");
+  if (!student || (!lines.length && !placed.length && !groupTotal)) {
     box.hidden = true;
     return;
   }
   box.hidden = false;
-  const title = document.createElement("span");
-  title.className = "request-title";
-  title.textContent = student + " の申し込み";
-  box.append(title);
-  for (const line of lines) appendRequestBits(box, line, null);
   const wantedMap = new Map(lines.map((line) => [requestLineKey(line), line]));
   const placedMap = new Map(placed.map((line) => [requestLineKey(line), line]));
   const keys = [...new Set([...wantedMap.keys(), ...placedMap.keys()])].sort((a, b) => {
@@ -2512,62 +3997,83 @@ function renderRequest() {
     if (subjectRank) return subjectRank;
     return compareName(left.teacher || "", right.teacher || "");
   });
-  if (keys.length) {
-    const sep = document.createElement("span");
-    sep.className = "request-sep";
-    sep.textContent = "｜";
-    box.append(sep);
-    const done = document.createElement("span");
-    done.className = "request-title";
-    done.textContent = "設定済み";
-    box.append(done);
-    for (const key of keys) {
-      const want = wantedMap.get(key);
-      const base = want || placedMap.get(key);
-      const got = placedMap.get(key) || {
-        subject: base.subject,
-        teacher: base.teacher,
-        face: 0,
-        online: 0,
-      };
-      appendRequestBits(box, got, want || { face: 0, online: 0 });
-    }
+  box.style.setProperty("--request-cols", String(Math.max(keys.length, 1)));
+  const wantedRow = document.createElement("div");
+  wantedRow.className = "request-row";
+  const title = document.createElement("span");
+  title.className = "request-title";
+  title.textContent = student + " の申し込み";
+  wantedRow.append(title);
+  const doneRow = document.createElement("div");
+  doneRow.className = "request-row";
+  const done = document.createElement("span");
+  done.className = "request-title";
+  done.textContent = "設定済み";
+  doneRow.append(done);
+  for (const key of keys) {
+    const want = wantedMap.get(key);
+    const base = want || placedMap.get(key);
+    const blank = { subject: base.subject, teacher: base.teacher, face: 0, online: 0 };
+    const got = placedMap.get(key) || blank;
+    appendRequestBits(wantedRow, want || blank, null, student);
+    appendRequestBits(doneRow, got, want || blank, student);
+  }
+  box.append(wantedRow, doneRow);
+  if (groupTotal) {
+    const groupLine = document.createElement("div");
+    groupLine.className = "request-group-line";
+    const bits = [];
+    if (groupTitles.group.length) bits.push("集団　" + groupTitles.group.join("　"));
+    if (groupTitles.small.length) bits.push("少人数　" + groupTitles.small.join("　"));
+    groupLine.textContent = "集団・少人数申し込み　" + bits.join("　");
+    box.append(groupLine);
   }
 }
 
 document.getElementById("mode-teacher").addEventListener("click", () => setMode("teacher"));
 document.getElementById("mode-student").addEventListener("click", () => setMode("student"));
 function setMode(mode) {
+  const nextName =
+    mode === "teacher"
+      ? state.lastTeacher || state.name
+      : state.lastStudent || state.name;
+  if (!confirmLeaveAttrIfNeeded(mode, nextName, "")) return;
+  rememberCurrentPerson();
   state.mode = mode;
-  state.query = "";
   state.focus = "";
-  state.pick = null;
-  document.getElementById("q").value = "";
-  document.getElementById("mode-teacher").className = mode === "teacher" ? "on" : "";
-  document.getElementById("mode-student").className = mode === "student" ? "on" : "";
-  const personWord = mode === "teacher" ? "講師" : "生徒";
-  document.getElementById("prev-person").textContent = "前の" + personWord;
-  document.getElementById("next-person").textContent = "次の" + personWord;
-  document.getElementById("list-label").textContent = personWord + "の名前をクリックすると切り替わります";
-  pickDefault();
+  restorePerson(mode);
+  keepEditAfterViewChange();
   renderPeople();
   renderBoard();
 }
 document.getElementById("who").addEventListener("change", (event) => {
-  state.name = event.target.value;
+  const next = event.target.value;
+  if (!confirmLeaveAttrIfNeeded(state.mode, next, state.focus)) {
+    event.target.value = state.name;
+    return;
+  }
+  state.name = next;
+  rememberCurrentPerson();
+  state.pick = null;
+  state.slot = null;
+  state.displace = null;
+  if (state.tool === "add") prepareAddPanel();
   renderPeople();
   renderBoard();
 });
 document.getElementById("prev-person").addEventListener("click", () => stepPerson(-1));
 document.getElementById("next-person").addEventListener("click", () => stepPerson(1));
 document.getElementById("clear-focus").addEventListener("click", () => {
+  if (!confirmLeaveAttrIfNeeded(state.mode, state.name, "")) return;
   state.focus = "";
   renderBoard();
 });
 document.body.addEventListener("click", () => {
   if (state.edit) {
-    if (!state.pick) return;
+    if (!state.pick && !state.slot && !state.displace) return;
     state.pick = null;
+    state.slot = null;
+    state.displace = null;
     renderBoard();
     return;
   }
@@ -2583,15 +4089,20 @@ document.getElementById("edit-toggle").addEventListener("click", () => {
   state.edit = !state.edit;
   state.focus = "";
   state.pick = null;
-  state.tool = "move";
+  state.slot = null;
+  state.displace = null;
+  state.tool = "";
   const move = document.getElementById("edit-move");
+  const copy = document.getElementById("edit-copy");
   const remove = document.getElementById("edit-delete");
   const add = document.getElementById("edit-add");
   move.hidden = !state.edit;
+  copy.hidden = !state.edit;
   remove.hidden = !state.edit;
   add.hidden = !state.edit;
   document.getElementById("edit-toggle").className = state.edit ? "on" : "";
-  move.className = state.edit ? "on" : "";
+  move.className = "";
+  copy.className = "";
   remove.className = "";
   add.className = "";
   if (!state.edit) document.getElementById("add-panel").hidden = true;
@@ -2607,12 +4118,7 @@ document.getElementById("login-form").addEventListener("submit", (event) => {
     error.textContent = "ユーザー名かパスワードが違います";
     return;
   }
-  session = {
-    name: account.name,
-    username: account.username,
-    password: account.password,
-    canEdit: Boolean(account.canEdit),
-  };
+  session = sessionFromAccount(account);
   saveSession();
   error.textContent = "";
   document.getElementById("login-password").value = "";
@@ -2633,6 +4139,10 @@ document.getElementById("edit-move").addEventListener("click", () => {
   if (!canEdit()) return;
   setEditTool("move");
 });
+document.getElementById("edit-copy").addEventListener("click", () => {
+  if (!canEdit()) return;
+  setEditTool("copy");
+});
 document.getElementById("edit-delete").addEventListener("click", () => {
   if (!canEdit()) return;
   setEditTool("delete");
@@ -2649,11 +4159,15 @@ document.getElementById("add-panel").addEventListener("click", (event) => event.
   document.getElementById(id).addEventListener("input", () => {
     if (state.tool !== "add") return;
     document.getElementById("add-error").textContent = "";
+    if (id === "add-student") syncAddCampusFromStudent();
+    writeAddDraft();
     renderBoard();
   });
   document.getElementById(id).addEventListener("change", () => {
     if (state.tool !== "add") return;
     document.getElementById("add-error").textContent = "";
+    if (id === "add-student") syncAddCampusFromStudent();
+    writeAddDraft();
     renderBoard();
   });
 });
@@ -2737,6 +4251,18 @@ document.getElementById("lock-all").addEventListener("click", (event) => {
   renderBoard();
 });
 document.getElementById("print").addEventListener("click", () => window.print());
+function refreshStudentAttrs() {
+  return fetch("/attrs")
+    .then((response) => (response.ok ? response.json() : null))
+    .then((data) => {
+      if (!data || !data.studentAttrs) return;
+      STUDENT_ATTRS = data.studentAttrs;
+      if (attrPanelOpen()) syncAttrOpen();
+      renderPeople();
+    })
+    .catch(() => {});
+}
+refreshStudentAttrs();
 document.getElementById("attr-open").addEventListener("click", (event) => {
   event.stopPropagation();
   const target = attrTargetStudent();
@@ -2747,17 +4273,15 @@ document.getElementById("attr-panel").addEventListener("click", (event) => event
 document.getElementById("attr-save").addEventListener("click", (event) => {
   event.preventDefault();
   event.stopPropagation();
-  saveAttrs(false);
-});
-document.getElementById("attr-complete").addEventListener("click", (event) => {
-  event.preventDefault();
-  event.stopPropagation();
-  saveAttrs(true);
+  saveAttrs();
 });
 document.getElementById("attr-cancel").addEventListener("click", (event) => {
   event.preventDefault();
   event.stopPropagation();
   closeAttrPanel();
+});
+document.getElementById("attr-deadline").addEventListener("input", () => {
+  syncAttrStrengthVisibility();
 });
 document.getElementById("q").addEventListener("input", (event) => {
   state.query = event.target.value;

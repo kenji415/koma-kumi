@@ -19,6 +19,7 @@ from koma.model import (
     LoginAccount,
     Mode,
     MustPlacement,
+    PreferredConsecutive,
     Role,
     Slot,
     Student,
@@ -55,11 +56,12 @@ def load_survey(path: str | Path) -> Survey:
     course = _load_course(workbook["概要"])
     roster = _roster_sheet(workbook)
     teachers, campus_columns = _load_roster(roster, warnings)
-    _attach_part_time_availability(workbook["非常勤アンケート"], teachers, course.start.year, warnings)
-    students = _load_students(workbook["生徒アンケート"], teachers, course.start.year, warnings)
+    _attach_part_time_availability(workbook["非常勤アンケート"], teachers, course.start, warnings)
+    students = _load_students(workbook["生徒アンケート"], teachers, course.start, warnings)
     if "生徒属性" in workbook.sheetnames:
         _load_student_limits(
-            workbook["生徒属性"], students, warnings, year=course.start.year, teachers=teachers
+            workbook["生徒属性"], students, warnings, year=course.start.year, teachers=teachers,
+            course_start=course.start,
         )
     holidays_from_roster = _load_teacher_roster_attrs(roster, teachers, course, warnings)
     if not holidays_from_roster and "講師公休" in workbook.sheetnames:
@@ -70,11 +72,11 @@ def load_survey(path: str | Path) -> Survey:
         )
     logins: list[LoginAccount] = []
     if "ログイン" in workbook.sheetnames:
-        logins = _load_logins(workbook["ログイン"], warnings)
+        logins = ensure_staff_login(_load_logins(workbook["ログイン"], warnings))
     group_sessions: list[GroupSession] = []
     if "集団・少人数日程" in workbook.sheetnames:
         group_sessions = _load_group_sessions(
-            workbook["集団・少人数日程"], teachers, course.start.year, warnings
+            workbook["集団・少人数日程"], teachers, course.start, warnings
         )
         if "集団・少人数受講者" in workbook.sheetnames:
             group_sessions = _load_group_enrollment(
@@ -101,7 +103,15 @@ def load_survey(path: str | Path) -> Survey:
     )
 
 
-_NAME_VARIANTS = str.maketrans({"﨑": "崎", "髙": "高", "塚": "塚", "神": "神"})
+_NAME_VARIANTS = str.maketrans(
+    {
+        "﨑": "崎",
+        "髙": "高",
+        "塚": "塚",
+        "神": "神",
+        "凜": "凛",  # 海田 真凜 / 真凛 など
+    }
+)
 
 
 def family_name(full_name: str) -> str:
@@ -112,6 +122,23 @@ def family_name(full_name: str) -> str:
 def normalize_name(value: str) -> str:
     text = str(value).translate(_NAME_VARIANTS)
     return re.sub(r"[\s\u3000]+", " ", text.replace("\u3000", " ")).strip()
+
+
+_CIRCLED_DIGITS = str.maketrans(
+    {
+        **{chr(0x2460 + i): str(i + 1) for i in range(20)},  # ①-⑳
+        **{chr(0x2474 + i): str(i + 1) for i in range(20)},  # ⑴-⒇
+        **{chr(0x2776 + i): str(i + 1) for i in range(10)},  # ❶-❿
+        **{chr(0x2780 + i): str(i + 1) for i in range(10)},  # ➀-➉
+        **{chr(0x278A + i): str(i + 1) for i in range(10)},  # ➊-➓
+        **{chr(0x24F5 + i): str(i + 1) for i in range(10)},  # ⓵-❿
+    }
+)
+
+
+def normalize_group_title(value: str) -> str:
+    """集団タイトルの空白と丸数字ゆれを揃える。"""
+    return normalize_name(value).translate(_CIRCLED_DIGITS)
 
 
 def _load_course(worksheet) -> Course:
@@ -161,10 +188,23 @@ def _load_online_desks(worksheet) -> dict[str, int]:
     return limits
 
 
+def normalize_gender(raw) -> str:
+    """男女表記を 男 / 女 / 空 にそろえる。"""
+    text = re.sub(r"[\s\u3000]+", "", str(raw or ""))
+    if not text:
+        return ""
+    if "男" in text or text in {"おとこ", "オトコ"}:
+        return "男"
+    if "女" in text or text in {"おんな", "オンナ"}:
+        return "女"
+    return ""
+
+
 def _load_roster(worksheet, warnings: list[str]) -> tuple[list[Teacher], list[str]]:
     sheet = worksheet.title or "講師属性"
     headers = _header_map(worksheet, max_row=1)
     campus_columns = [name for name in headers if name.endswith("校")]
+    gender_col = headers.get("男女")
     teachers: list[Teacher] = []
     seen: dict[str, Teacher] = {}
     for row in range(2, worksheet.max_row + 1):
@@ -188,7 +228,14 @@ def _load_roster(worksheet, warnings: list[str]) -> tuple[list[Teacher], list[st
                 duties[campus] = CampusDuty(campus, can_unlock=False)
             else:
                 warnings.append(f"{sheet} {row}行 {campus}: 1 と 2 以外の値です ({code}): {name}")
-        teacher = Teacher(name=name, family_name=family_name(name), role=role, duties=duties)
+        gender = normalize_gender(_cell(worksheet, row, gender_col)) if gender_col is not None else ""
+        teacher = Teacher(
+            name=name,
+            family_name=family_name(name),
+            role=role,
+            duties=duties,
+            gender=gender,
+        )
         if name in seen:
             warnings.append(f"{sheet}: 講師名が重複しています: {name}")
         seen[name] = teacher
@@ -196,14 +243,30 @@ def _load_roster(worksheet, warnings: list[str]) -> tuple[list[Teacher], list[st
     return teachers, campus_columns
 
 
-def _load_logins(worksheet, warnings: list[str]) -> list[LoginAccount]:
-    """A列講師名、B列が編集なら編集可、C列ユーザー名、D列は編集者のパスワード。
+STAFF_LOGIN = LoginAccount(
+    name="スタッフ",
+    username="staff",
+    can_edit=False,
+    password="staff",
+    can_view_all=True,
+    can_save_attrs=True,
+)
 
-    閲覧のみの人は、パスワードにユーザー名と同じ文字を入れれば入れる。
+
+def ensure_staff_login(logins: list[LoginAccount]) -> list[LoginAccount]:
+    """staff / staff のスタッフ枠を必ず用意する（コマ編集なし・全閲覧・属性保存可）。"""
+    others = [account for account in logins if account.username != STAFF_LOGIN.username]
+    return [*others, STAFF_LOGIN]
+
+
+def _load_logins(worksheet, warnings: list[str]) -> list[LoginAccount]:
+    """A列講師名、C列ユーザー名、D列パスワード。
+
+    講師名で載せる人は全員、全講師・全生徒の閲覧とコマ編集ができる。
+    パスワードが空ならユーザー名と同じにする。B列の編集表記は使わない。
     """
     headers = _header_map(worksheet, max_row=1)
     name_column = headers.get("講師名") or headers.get("氏名") or 1
-    edit_column = headers.get("編集") or headers.get("権限") or 2
     username_column = headers.get("ユーザー名") or headers.get("ID") or headers.get("ログイン") or 3
     password_column = headers.get("パスワード") or 4
     start_row = 2
@@ -233,17 +296,19 @@ def _load_logins(worksheet, warnings: list[str]) -> list[LoginAccount]:
             accounts = [account for account in accounts if account.username != username]
         seen.add(name)
         seen_users.add(username)
-        edit_raw = _cell(worksheet, row, edit_column)
-        can_edit = str(edit_raw or "").strip() == "編集"
-        if can_edit:
-            password_raw = _cell(worksheet, row, password_column)
-            password = "" if password_raw is None else str(password_raw).strip()
-            if not password:
-                warnings.append(f"ログイン {row}行: {name} は編集権限なのにパスワードが空です")
-        else:
+        password_raw = _cell(worksheet, row, password_column)
+        password = "" if password_raw is None else str(password_raw).strip()
+        if not password:
             password = username
         accounts.append(
-            LoginAccount(name=name, username=username, can_edit=can_edit, password=password)
+            LoginAccount(
+                name=name,
+                username=username,
+                can_edit=True,
+                password=password,
+                can_view_all=True,
+                can_save_attrs=True,
+            )
         )
     return accounts
 
@@ -392,7 +457,9 @@ def _apply_teacher_extra_columns(
         teacher.max_wait_total = _clamp_gap(_optional_int(total_raw)) if _filled(total_raw) else None
 
 
-def _attach_part_time_availability(worksheet, teachers: list[Teacher], year: int, warnings: list[str]) -> None:
+def _attach_part_time_availability(
+    worksheet, teachers: list[Teacher], course_start: date, warnings: list[str]
+) -> None:
     headers = _header_map(worksheet, max_row=1)
     date_headers = [name for name in headers if name.startswith("d_")]
     campus_columns = campus_columns_from_headers(headers)
@@ -408,7 +475,7 @@ def _attach_part_time_availability(worksheet, teachers: list[Teacher], year: int
         name = normalize_name(str(raw_name))
         source_id = int(raw_id) if raw_id is not None else row
         availability = {
-            _slot_from_header(header, year): code
+            _slot_from_header(header, course_start): code
             for header in date_headers
             if (code := _as_int(_cell(worksheet, row, headers[header]))) is not None
         }
@@ -442,7 +509,9 @@ def _attach_part_time_availability(worksheet, teachers: list[Teacher], year: int
         matched.source_id = source_id
 
 
-def _load_students(worksheet, teachers: list[Teacher], year: int, warnings: list[str]) -> list[Student]:
+def _load_students(
+    worksheet, teachers: list[Teacher], course_start: date, warnings: list[str]
+) -> list[Student]:
     headers = _header_map(worksheet, max_row=1)
     date_headers = [name for name in headers if name.startswith("d_")]
     campus_columns = campus_columns_from_headers(headers)
@@ -465,7 +534,7 @@ def _load_students(worksheet, teachers: list[Teacher], year: int, warnings: list
             if _as_int(_cell(worksheet, row, column)) == 1
         )
         availability = {
-            _slot_from_header(header, year): code
+            _slot_from_header(header, course_start): code
             for header in date_headers
             if (code := _as_int(_cell(worksheet, row, headers[header]))) is not None
         }
@@ -574,6 +643,18 @@ class _LimitInput:
     has_musts: bool = False
     window_requests: tuple[WindowRequest, ...] = ()
     has_windows: bool = False
+    mode_preference: str = ""
+    has_mode_preference: bool = False
+    study_gap_min: int | None = None
+    study_gap_max: int | None = None
+    has_study_gap: bool = False
+    steady_period_min: int | None = None
+    steady_period_max: int | None = None
+    has_steady_period: bool = False
+    preferred_consecutive: tuple[PreferredConsecutive, ...] = ()
+    has_preferred_consecutive: bool = False
+    allow_shift: bool = False
+    has_shift: bool = False
 
 
 def _load_student_limits(
@@ -582,6 +663,7 @@ def _load_student_limits(
     warnings: list[str],
     *,
     year: int | None = None,
+    course_start: date | None = None,
     teachers: list[Teacher] | None = None,
 ) -> None:
     headers = _header_map(worksheet, max_row=1)
@@ -589,19 +671,28 @@ def _load_student_limits(
         warnings.append("生徒属性: 生徒名の列がありません")
         return
     by_name = {student.name: student for student in students}
+    by_compact = {student.name.replace(" ", ""): student for student in students}
+
+    def _lookup_student(name: str) -> Student | None:
+        return by_name.get(name) or by_compact.get(name.replace(" ", ""))
+
     seen: set[str] = set()
     default_input: _LimitInput | None = None
     overlays: list[tuple[int, str, _LimitInput]] = []
     multi_teacher: dict[str, tuple[int, dict[str, list[TeacherShare]]]] = {}
     current_teachers: dict[str, tuple[int, dict]] = {}
+    count_deltas: dict[str, tuple[int, tuple]] = {}
     split_column = headers.get("同一科目複数担当割り当て")
     current_column = headers.get("現状の担当講師") or headers.get("担当講師")
+    delta_column = headers.get("コマ増減")
     for row in range(2, (worksheet.max_row or 1) + 1):
         raw_name = _cell(worksheet, row, headers["生徒名"])
         if raw_name is None or str(raw_name).strip() == "":
             continue
         name = normalize_name(str(raw_name))
-        parsed = _read_limit_input(worksheet, headers, row, warnings, year=year)
+        parsed = _read_limit_input(
+            worksheet, headers, row, warnings, year=year, course_start=course_start
+        )
         if name == "デフォルト":
             if default_input is not None:
                 warnings.append("生徒属性: デフォルト行が複数あります。下の行を使います")
@@ -618,6 +709,12 @@ def _load_student_limits(
                 from koma.current_teachers import parse_current_teachers
 
                 current_teachers[name] = (row, parse_current_teachers(raw_current))
+        if delta_column is not None:
+            raw_delta = _cell(worksheet, row, delta_column)
+            if _preference_filled(raw_delta):
+                from koma.count_deltas import parse_count_deltas
+
+                count_deltas[name] = (row, parse_count_deltas(raw_delta, row, warnings))
     base = _materialize_limits(default_input) if default_input is not None else StudentLimits()
     if default_input is not None:
         warnings.append(
@@ -631,21 +728,50 @@ def _load_student_limits(
         student.limits = base
         student.attrs_complete = False
         student.deadline_strength = ""
+        student.attr_notes = ""
+        student.alone_ng_teachers = ()
+        student.gender = ""
+        student.attr_form = {}
     complete_column = headers.get("入力完了")
     strength_column = headers.get("期限の強さ")
+    notes_column = headers.get("注意事項")
+    alone_ng_column = headers.get("二人きり対面NG")
+    gender_column = headers.get("男女")
     for row, name, parsed in overlays:
-        student = by_name.get(name)
+        student = _lookup_student(name)
         if student is None:
-            warnings.append(f"生徒属性 {row}行: {name} は生徒アンケートにありません")
-            continue
+            student = Student(name=name, source_id=None, campuses=(), availability={})
+            students.append(student)
+            by_name[name] = student
+            by_compact[name.replace(" ", "")] = student
+            warnings.append(
+                f"生徒属性 {row}行: {name} は生徒アンケートにまだないので、属性だけの行として読みました"
+            )
         if name in seen:
             warnings.append(f"生徒属性: {name} が重複しています。値が入ったセルは下の行を優先し、空欄は上の行を残します")
         seen.add(name)
         student.limits = _overlay_limits(student.limits, parsed)
+        student.attr_form = {**student.attr_form, **_attr_form_patch(parsed)}
         if strength_column is not None:
             label = _deadline_strength_label(_cell(worksheet, row, strength_column))
             if label:
                 student.deadline_strength = label
+        if notes_column is not None:
+            raw_notes = _cell(worksheet, row, notes_column)
+            if _filled(raw_notes):
+                student.attr_notes = str(raw_notes).strip()
+        if alone_ng_column is not None:
+            raw_alone = _cell(worksheet, row, alone_ng_column)
+            if _filled(raw_alone):
+                student.alone_ng_teachers = tuple(
+                    normalize_name(part)
+                    for part in re.split(r"[、,，]+", str(raw_alone))
+                    if str(part).strip()
+                )
+        if gender_column is not None:
+            gender = normalize_gender(_cell(worksheet, row, gender_column))
+            if gender:
+                student.gender = gender
         if complete_column is not None:
             raw_complete = _cell(worksheet, row, complete_column)
             if _attrs_complete_value(raw_complete):
@@ -653,19 +779,54 @@ def _load_student_limits(
             elif _filled(raw_complete):
                 student.attrs_complete = False
     if teachers is not None:
-        from koma.current_teachers import apply_current_teachers
+        from koma.count_deltas import apply_count_deltas
+        from koma.current_teachers import (
+            apply_current_teachers,
+            gate_contracts_to_assigned_teachers,
+            mark_outside_teacher_requests,
+            resolve_assigned_teacher_names,
+        )
 
-        # 現状の担当を先に結び、そのあと同一科目複数担当で内訳を割る。
+        # 担当外フラグは上書き前のアンケート講師で判定
+        for name, (_row, by_subject) in current_teachers.items():
+            student = _lookup_student(name)
+            if student is None:
+                continue
+            mark_outside_teacher_requests(student, by_subject, teachers)
+        # 現状の担当 → 複数担当の内訳 → コマ増減（プラスのみ反映）
         for name, (row, by_subject) in current_teachers.items():
-            student = by_name.get(name)
+            student = _lookup_student(name)
             if student is None:
                 continue
             apply_current_teachers(student, by_subject, teachers, warnings, row=row)
         for name, (row, by_subject) in multi_teacher.items():
-            student = by_name.get(name)
+            student = _lookup_student(name)
             if student is None:
                 continue
             _apply_multi_teacher_assignments(student, by_subject, teachers, warnings, row=row)
+        for name, (row, deltas) in count_deltas.items():
+            student = _lookup_student(name)
+            if student is None:
+                continue
+            apply_count_deltas(student, deltas, warnings, row=row)
+        # 承認済み講師を確定し、担当に無い契約は組まない
+        for student in students:
+            merged: dict[str, list] = {}
+            entry = current_teachers.get(student.name)
+            if entry is not None:
+                for subject, assigns in entry[1].items():
+                    merged.setdefault(subject, []).extend(assigns)
+            multi_entry = multi_teacher.get(student.name)
+            if multi_entry is not None:
+                from koma.current_teachers import CurrentTeacherAssign
+
+                for subject, shares in multi_entry[1].items():
+                    for share in shares:
+                        merged.setdefault(subject, []).append(
+                            CurrentTeacherAssign(subject, share.teacher_name, share.mode)
+                        )
+            student.assigned_teachers = resolve_assigned_teacher_names(merged, teachers) if merged else {}
+            gate_contracts_to_assigned_teachers(student)
 
 
 def _cap_text(value: int | None) -> str:
@@ -683,6 +844,7 @@ def _read_limit_input(
     warnings: list[str],
     *,
     year: int | None = None,
+    course_start: date | None = None,
 ) -> _LimitInput:
     def read(column_name: str):
         column = headers.get(column_name)
@@ -706,20 +868,31 @@ def _read_limit_input(
     preferred_periods = _preferred_periods(periods, row, warnings)
     musts = read("必ず入れる日程")
     soft_musts = read("出来れば入れる日程")
-    must_placements = _must_placements(musts, row, warnings, year=year, required=True) + _must_placements(
-        soft_musts, row, warnings, year=year, required=False
+    hard_days = _day_schedule(
+        musts, row, warnings, year=year, course_start=course_start, required=True
     )
+    soft_days = _day_schedule(
+        soft_musts, row, warnings, year=year, course_start=course_start, required=False
+    )
+    must_placements = hard_days[0] + soft_days[0]
     must_windows = _window_requests(
-        read("必ず入れる期間"), row, warnings, year=year, required=True
+        read("必ず入れる期間"), row, warnings, year=year, course_start=course_start, required=True
     )
     soft_windows = _window_requests(
-        read("出来れば入れる期間"), row, warnings, year=year, required=False
+        read("出来れば入れる期間"), row, warnings, year=year, course_start=course_start, required=False
     )
-    window_requests = must_windows + soft_windows
+    # 日程の「12/29 2コマ」は単日の期間希望として扱う
+    window_requests = hard_days[1] + soft_days[1] + must_windows + soft_windows
+    mode_preference = _parse_mode_preference(read("対面OL優先"), row, warnings)
+    study_min, study_max = _parse_study_gap(read("コマ間自習"), row, warnings)
+    steady_min, steady_max = _parse_steady_period(read("時間帯一定"), row, warnings)
+    preferred_consecutive_raw = read("連続希望科目")
+    preferred_consecutive = _parse_preferred_consecutive(preferred_consecutive_raw, row, warnings)
+    shift = read("前後倒し")
     return _LimitInput(
         max_consecutive=_optional_int(consecutive),
         has_consecutive=_filled(consecutive),
-        max_per_day=_optional_int(daily),
+        max_per_day=_clamp_daily(_optional_int(daily)),
         has_daily=_filled(daily),
         allow_campus_move=_is_yes(campus),
         has_campus=_filled(campus),
@@ -743,7 +916,47 @@ def _read_limit_input(
         has_musts=_preference_filled(musts) or _preference_filled(soft_musts),
         window_requests=window_requests,
         has_windows=bool(window_requests),
+        mode_preference=mode_preference or "",
+        has_mode_preference=mode_preference is not None,
+        study_gap_min=study_min,
+        study_gap_max=study_max,
+        has_study_gap=study_min is not None,
+        steady_period_min=steady_min,
+        steady_period_max=steady_max,
+        has_steady_period=steady_min is not None,
+        preferred_consecutive=preferred_consecutive,
+        has_preferred_consecutive=_preference_filled(preferred_consecutive_raw),
+        allow_shift=_is_yes(shift),
+        has_shift=_filled(shift),
     )
+
+
+def _attr_form_patch(raw: _LimitInput) -> dict[str, str]:
+    """シートに実際に書かれたセルだけ、属性フォーム用の表示値にする。"""
+    patch: dict[str, str] = {}
+    if raw.has_consecutive:
+        patch["maxConsecutive"] = (
+            "" if raw.max_consecutive is None else str(raw.max_consecutive)
+        )
+    if raw.has_daily:
+        patch["maxPerDay"] = "" if raw.max_per_day is None else str(raw.max_per_day)
+    if raw.has_campus:
+        patch["campusMove"] = "あり" if raw.allow_campus_move else "なし"
+    if raw.has_mixed:
+        patch["mixedMode"] = "あり" if raw.allow_mixed_mode_day else "なし"
+    if raw.has_gap:
+        patch["maxGap"] = "" if raw.max_gap is None else str(raw.max_gap)
+    if raw.has_shift:
+        patch["allowShift"] = "あり" if raw.allow_shift else "なし"
+    if raw.has_attendance:
+        # フォーム用。警告文の「ほどほど（自動）」は出さない
+        if raw.attendance == "pack":
+            patch["attendance"] = "固める"
+        elif raw.attendance == "scatter":
+            patch["attendance"] = "散らす"
+        else:
+            patch["attendance"] = "ほどほど"
+    return patch
 
 
 def _materialize_limits(raw: _LimitInput) -> StudentLimits:
@@ -764,6 +977,13 @@ def _materialize_limits(raw: _LimitInput) -> StudentLimits:
         preferred_periods=raw.preferred_periods if raw.has_periods else frozenset(),
         must_placements=raw.must_placements if raw.has_musts else (),
         window_requests=raw.window_requests if raw.has_windows else (),
+        mode_preference=raw.mode_preference if raw.has_mode_preference else "",
+        study_gap_min=raw.study_gap_min if raw.has_study_gap else None,
+        study_gap_max=raw.study_gap_max if raw.has_study_gap else None,
+        steady_period_min=raw.steady_period_min if raw.has_steady_period else None,
+        steady_period_max=raw.steady_period_max if raw.has_steady_period else None,
+        preferred_consecutive=raw.preferred_consecutive if raw.has_preferred_consecutive else (),
+        allow_shift=raw.allow_shift if raw.has_shift else False,
     )
 
 
@@ -784,6 +1004,15 @@ def _overlay_limits(base: StudentLimits, raw: _LimitInput) -> StudentLimits:
         preferred_periods=raw.preferred_periods if raw.has_periods else base.preferred_periods,
         must_placements=raw.must_placements if raw.has_musts else base.must_placements,
         window_requests=raw.window_requests if raw.has_windows else base.window_requests,
+        mode_preference=raw.mode_preference if raw.has_mode_preference else base.mode_preference,
+        study_gap_min=raw.study_gap_min if raw.has_study_gap else base.study_gap_min,
+        study_gap_max=raw.study_gap_max if raw.has_study_gap else base.study_gap_max,
+        steady_period_min=raw.steady_period_min if raw.has_steady_period else base.steady_period_min,
+        steady_period_max=raw.steady_period_max if raw.has_steady_period else base.steady_period_max,
+        preferred_consecutive=(
+            raw.preferred_consecutive if raw.has_preferred_consecutive else base.preferred_consecutive
+        ),
+        allow_shift=raw.allow_shift if raw.has_shift else base.allow_shift,
     )
 
 
@@ -806,6 +1035,89 @@ def _parse_attendance(value, row: int, warnings: list[str]) -> str | None:
         return _ATTENDANCE[text]
     warnings.append(f"生徒属性 {row}行: 通塾頻度「{text}」は固める・散らす・ほどほどのどれかです。ほどほどにします")
     return "auto"
+
+
+_MODE_PREFERENCE = {
+    "対面": "face",
+    "ol": "online",
+    "ｏｌ": "online",
+    "オンライン": "online",
+    "ｵﾝﾗｲﾝ": "online",
+    "mix": "mix",
+    "ｍｉｘ": "mix",
+    "ミックス": "mix",
+    "混ぜる": "mix",
+    "混合": "mix",
+}
+
+
+def _parse_mode_preference(value, row: int, warnings: list[str]) -> str | None:
+    """対面 / OL / mix。空欄は希望なし。"""
+    if not _preference_filled(value):
+        return None
+    text = str(value).strip().translate(_FULLWIDTH_DIGITS).casefold()
+    # casefold で OL→ol。日本語キーはそのまま再正規化
+    raw = str(value).strip()
+    key = raw.translate(_FULLWIDTH_DIGITS)
+    mapped = _MODE_PREFERENCE.get(key) or _MODE_PREFERENCE.get(key.casefold())
+    if mapped is None and text in _MODE_PREFERENCE:
+        mapped = _MODE_PREFERENCE[text]
+    if mapped is None:
+        warnings.append(f"生徒属性 {row}行: 対面OL優先「{raw}」は対面・OL・mixのどれかです")
+        return None
+    return mapped
+
+
+_STUDY_GAP = re.compile(
+    r"^(?P<lo>\d+)\s*(?:[-~〜～－—]\s*(?P<hi>\d+))?$"
+)
+
+
+def _parse_study_gap(value, row: int, warnings: list[str]) -> tuple[int | None, int | None]:
+    """1 または 1-2。コマ間自習の希望幅（上限は空きコマ上限側）。"""
+    if not _preference_filled(value):
+        return None, None
+    text = str(value).strip().translate(_FULLWIDTH_DIGITS)
+    text = re.sub(r"[\s\u3000]+", "", text)
+    text = text.replace("コマ", "").replace("空き", "").replace("空", "")
+    matched = _STUDY_GAP.fullmatch(text)
+    if matched is None:
+        warnings.append(f"生徒属性 {row}行: コマ間自習「{value}」は 1 や 1-2 のように書いてください")
+        return None, None
+    lo = int(matched.group("lo"))
+    hi = int(matched.group("hi")) if matched.group("hi") is not None else lo
+    if lo > hi:
+        lo, hi = hi, lo
+    if lo < 0 or hi > 6:
+        warnings.append(f"生徒属性 {row}行: コマ間自習「{value}」は0〜6の範囲で書いてください")
+        return None, None
+    return lo, hi
+
+
+_STEADY_PERIOD = re.compile(
+    r"^(?P<lo>\d+)\s*限?\s*(?:[-~〜～－—]\s*(?P<hi>\d+)\s*限?)?$"
+)
+
+
+def _parse_steady_period(value, row: int, warnings: list[str]) -> tuple[int | None, int | None]:
+    """1-8 / 2-5。できれば時間帯を揃えたい範囲。"""
+    if not _preference_filled(value):
+        return None, None
+    text = str(value).strip().translate(_FULLWIDTH_DIGITS)
+    text = re.sub(r"[\s\u3000]+", "", text)
+    text = text.replace("時限", "限")
+    matched = _STEADY_PERIOD.fullmatch(text)
+    if matched is None:
+        warnings.append(f"生徒属性 {row}行: 時間帯一定「{value}」は 1-8 や 2-5 のように書いてください")
+        return None, None
+    lo = int(matched.group("lo"))
+    hi = int(matched.group("hi")) if matched.group("hi") is not None else lo
+    if lo > hi:
+        lo, hi = hi, lo
+    if lo < 1 or hi > 8:
+        warnings.append(f"生徒属性 {row}行: 時間帯一定「{value}」は1〜8限の範囲で書いてください")
+        return None, None
+    return lo, hi
 
 
 _NONE_WORDS = {"なし", "無し", "無", "ない", "なし。"}
@@ -895,7 +1207,7 @@ def _parse_designated_holidays(
     else:
         values = []
         for part in _split_must_entries(value):
-            parsed = _parse_must_day(part, course.start.year)
+            parsed = _parse_must_day(part, course.start.year, not_before=course.start)
             if parsed is None:
                 warnings.append(f"{sheet} {row}行: 指定公休「{part}」の日付が読めません")
                 continue
@@ -1273,17 +1585,43 @@ def _must_placements(
     warnings: list[str],
     *,
     year: int | None = None,
+    course_start: date | None = None,
     required: bool = True,
 ) -> tuple[MustPlacement, ...]:
+    """互換用。〇コマ付きは捨てるので、シート読込は _day_schedule を使う。"""
+    return _day_schedule(
+        value, row, warnings, year=year, course_start=course_start, required=required
+    )[0]
+
+
+def _day_schedule(
+    value,
+    row: int,
+    warnings: list[str],
+    *,
+    year: int | None = None,
+    course_start: date | None = None,
+    required: bool = True,
+) -> tuple[tuple[MustPlacement, ...], tuple[WindowRequest, ...]]:
+    """日程列。通常は MustPlacement、12/29 2コマ は単日の WindowRequest。"""
     if not _preference_filled(value):
-        return ()
-    base_year = year or date.today().year
-    items: list[MustPlacement] = []
+        return (), ()
+    base_year = year or (course_start.year if course_start else date.today().year)
+    musts: list[MustPlacement] = []
+    windows: list[WindowRequest] = []
     for entry in _split_must_entries(value):
-        parsed = _parse_must_entry(entry, row, warnings, base_year, required=required)
+        day_windows = _parse_day_count_entry(
+            entry, row, warnings, base_year, required=required, course_start=course_start
+        )
+        if day_windows is not None:
+            windows.extend(day_windows)
+            continue
+        parsed = _parse_must_entry(
+            entry, row, warnings, base_year, required=required, course_start=course_start
+        )
         if parsed is not None:
-            items.append(parsed)
-    return tuple(items)
+            musts.append(parsed)
+    return tuple(musts), tuple(windows)
 
 
 _WINDOW_RANGE = re.compile(
@@ -1291,6 +1629,9 @@ _WINDOW_RANGE = re.compile(
     r"(?P<end>(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2})\s*(?P<body>.*)$"
 )
 _WINDOW_COUNT = re.compile(r"(\d+)\s*コマ")
+_DAY_COUNT_HEAD = re.compile(
+    r"^(?P<day>(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2})\s+(?P<body>.+)$"
+)
 
 
 def _window_requests(
@@ -1299,15 +1640,74 @@ def _window_requests(
     warnings: list[str],
     *,
     year: int | None = None,
+    course_start: date | None = None,
     required: bool,
 ) -> tuple[WindowRequest, ...]:
     if not _preference_filled(value):
         return ()
-    base_year = year or date.today().year
+    base_year = year or (course_start.year if course_start else date.today().year)
     items: list[WindowRequest] = []
     for entry in _split_must_entries(value):
-        items.extend(_parse_window_entry(entry, row, warnings, base_year, required=required))
+        items.extend(
+            _parse_window_entry(
+                entry, row, warnings, base_year, required=required, course_start=course_start
+            )
+        )
     return tuple(items)
+
+
+def _parse_day_count_entry(
+    entry: str,
+    row: int,
+    warnings: list[str],
+    year: int,
+    *,
+    required: bool,
+    course_start: date | None = None,
+) -> list[WindowRequest] | None:
+    """12/29 2コマ / 12/29 2コマ 算数 → その日だけの期間希望。該当しなければ None。"""
+    text = re.sub(r"[\s\u3000]+", " ", entry.translate(_FULLWIDTH_DIGITS)).strip()
+    matched = _DAY_COUNT_HEAD.match(text)
+    if matched is None:
+        return None
+    body = matched.group("body").strip()
+    if _WINDOW_COUNT.search(body) is None:
+        return None
+    day = _parse_must_day(matched.group("day"), year, not_before=course_start)
+    if day is None:
+        label = "必ず入れる日程" if required else "出来れば入れる日程"
+        warnings.append(f"生徒属性 {row}行: {label}「{entry}」の日付が読めません")
+        return []
+    counts = list(_WINDOW_COUNT.finditer(body))
+    found: list[WindowRequest] = []
+    for index, hit in enumerate(counts):
+        count = int(hit.group(1))
+        if count <= 0:
+            label = "必ず入れる日程" if required else "出来れば入れる日程"
+            warnings.append(f"生徒属性 {row}行: {label}「{entry}」のコマ数が不正です")
+            continue
+        # コマ数の前に時限などがあると属性に紛れないよう、各コマ指定の後ろだけ読む
+        attr_start = hit.end()
+        attr_end = counts[index + 1].start() if index + 1 < len(counts) else len(body)
+        prefix = body[: hit.start()].strip()
+        if prefix and index == 0:
+            # 「2限 2コマ」のように時限とコマが同居したら従来の日程として扱う
+            if _parse_must_period(prefix.split()[0]) is not None:
+                return None
+        subject, teacher, mode, campus = _parse_window_attrs(body[attr_start:attr_end])
+        found.append(
+            WindowRequest(
+                start=day,
+                end=day,
+                count=count,
+                required=required,
+                subject=subject,
+                teacher=teacher,
+                mode=mode,
+                campus=campus,
+            )
+        )
+    return found
 
 
 def _parse_window_entry(
@@ -1317,14 +1717,15 @@ def _parse_window_entry(
     year: int,
     *,
     required: bool,
+    course_start: date | None = None,
 ) -> list[WindowRequest]:
     text = re.sub(r"[\s\u3000]+", " ", entry.translate(_FULLWIDTH_DIGITS)).strip()
     matched = _WINDOW_RANGE.match(text)
     if matched is None:
         warnings.append(f"生徒属性 {row}行: 期間「{entry}」の日付範囲が読めません")
         return []
-    start = _parse_must_day(matched.group("start"), year)
-    end = _parse_must_day(matched.group("end"), year)
+    start = _parse_must_day(matched.group("start"), year, not_before=course_start)
+    end = _parse_must_day(matched.group("end"), year, not_before=course_start)
     if start is None or end is None:
         warnings.append(f"生徒属性 {row}行: 期間「{entry}」の日付が読めません")
         return []
@@ -1399,12 +1800,13 @@ def _parse_must_entry(
     year: int,
     *,
     required: bool = True,
+    course_start: date | None = None,
 ) -> MustPlacement | None:
     normalized = re.sub(r"[\s\u3000]+", " ", entry.translate(_FULLWIDTH_DIGITS)).strip()
     tokens = [part for part in normalized.split(" ") if part]
     if not tokens:
         return None
-    day = _parse_must_day(tokens[0], year)
+    day = _parse_must_day(tokens[0], year, not_before=course_start)
     if day is None:
         label = "必ず入れる日程" if required else "出来れば入れる日程"
         warnings.append(f"生徒属性 {row}行: {label}「{entry}」の日付が読めません")
@@ -1443,16 +1845,24 @@ def _parse_must_entry(
     )
 
 
-def _parse_must_day(token: str, year: int) -> date | None:
+def _parse_must_day(
+    token: str, year: int, *, not_before: date | None = None
+) -> date | None:
     text = token.translate(_FULLWIDTH_DIGITS).strip()
     match = re.fullmatch(r"(?:(\d{4})[/-])?(\d{1,2})[/-](\d{1,2})", text)
     if not match:
         return None
     raw_year, month, day = match.groups()
     try:
-        return date(int(raw_year) if raw_year else year, int(month), int(day))
+        parsed = date(int(raw_year) if raw_year else year, int(month), int(day))
     except ValueError:
         return None
+    if raw_year is None and not_before is not None and parsed < not_before:
+        try:
+            parsed = date(parsed.year + 1, parsed.month, parsed.day)
+        except ValueError:
+            return None
+    return parsed
 
 
 def _parse_must_period(token: str) -> int | None:
@@ -1470,6 +1880,13 @@ def _clamp_gap(value: int | None) -> int | None:
     if value is None:
         return None
     return min(6, max(0, value))
+
+
+def _clamp_daily(value: int | None) -> int | None:
+    """1日上限。記入値はそのまま（1以上）。未記入のときの目安4は solve 側。"""
+    if value is None:
+        return None
+    return max(1, value)
 
 
 def _optional_int(value) -> int | None:
@@ -1497,9 +1914,22 @@ def _deadline_strength_label(value) -> str:
 
 
 def _attrs_complete_value(value) -> bool:
-    if value is None:
+    if value is None or value is False:
         return False
-    return str(value).strip() in {"済", "完了", "入力完了", "1", "はい", "あり"}
+    if value is True:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value != 0
+    text = str(value).strip().replace("\u3000", " ")
+    if not text:
+        return False
+    lowered = text.lower()
+    return text in {"済", "済み", "完了", "入力完了", "1", "はい", "あり", "〇", "○"} or lowered in {
+        "true",
+        "yes",
+        "ok",
+        "done",
+    }
 
 
 def _optional_date(value) -> date | None:
@@ -1528,6 +1958,38 @@ def _ng_subjects(value, row: int, warnings: list[str]) -> frozenset[str]:
     return frozenset(found)
 
 
+def _parse_preferred_consecutive(value, row: int, warnings: list[str]) -> tuple[PreferredConsecutive, ...]:
+    """連続希望科目。例: 国語 四谷本部校,算数 四谷本部校 / 校舎省略なら 算数,国語。"""
+    if value is None or str(value).strip() == "":
+        return ()
+    by_campus: dict[str, set[str]] = {}
+    for raw_part in re.split(r"[、,，]+", str(value).strip()):
+        part = raw_part.strip()
+        if not part:
+            continue
+        subject = next((name for name in _KNOWN_SUBJECTS if part.startswith(name)), None)
+        if subject is None:
+            warnings.append(f"生徒属性 {row}行: 連続希望科目「{part}」は科目名として読んでいません")
+            continue
+        campus = normalize_name(part[len(subject) :]).strip()
+        if campus and not campus.endswith("校"):
+            warnings.append(f"生徒属性 {row}行: 連続希望科目の校舎「{campus}」は校で終わらないので読んでいません")
+            continue
+        by_campus.setdefault(campus, set()).add(subject)
+    groups = [
+        PreferredConsecutive(campus=campus, subjects=frozenset(subjects))
+        for campus, subjects in sorted(by_campus.items())
+        if len(subjects) >= 2
+    ]
+    for campus, subjects in sorted(by_campus.items()):
+        if len(subjects) < 2:
+            label = campus or "校舎未指定"
+            warnings.append(
+                f"生徒属性 {row}行: 連続希望科目の{label}は科目が1つだけなので連コマ希望になりません"
+            )
+    return tuple(groups)
+
+
 def _subject_from_title(title: str) -> str:
     for subject, _key in SUBJECTS:
         if title.startswith(subject):
@@ -1535,7 +1997,9 @@ def _subject_from_title(title: str) -> str:
     return ""
 
 
-def _load_group_sessions(worksheet, teachers: list[Teacher], year: int, warnings: list[str]) -> list[GroupSession]:
+def _load_group_sessions(
+    worksheet, teachers: list[Teacher], course_start: date, warnings: list[str]
+) -> list[GroupSession]:
     headers: dict[str, int] = {}
     for cell in worksheet[1]:
         if cell.value is None or str(cell.value).strip() == "":
@@ -1568,7 +2032,7 @@ def _load_group_sessions(worksheet, teachers: list[Teacher], year: int, warnings
         slot = _group_slot(
             worksheet.cell(row, headers["日付"]).value,
             worksheet.cell(row, headers["限"]).value,
-            year,
+            course_start,
         )
         if slot is None:
             warnings.append(
@@ -1592,7 +2056,15 @@ def _load_group_enrollment(worksheet, sessions: list[GroupSession], students: li
     if "生徒名" not in headers or "タイトル" not in headers:
         warnings.append("集団・少人数受講者: 生徒名またはタイトルの見出しがありません")
         return sessions
-    by_title = {session.title: session for session in sessions}
+    by_title: dict[str, GroupSession] = {}
+    for session in sessions:
+        key = normalize_group_title(session.title)
+        if key in by_title:
+            warnings.append(
+                f"集団・少人数受講者: タイトル「{session.title}」は"
+                f"「{by_title[key].title}」と同じ扱いになります"
+            )
+        by_title[key] = session
     known = {normalize_name(student.name): student.name for student in students}
     enrolled: dict[str, list[str]] = {session.title: [] for session in sessions}
     for row in range(2, (worksheet.max_row or 1) + 1):
@@ -1612,11 +2084,12 @@ def _load_group_enrollment(worksheet, sessions: list[GroupSession], students: li
             title = part.strip()
             if title == "":
                 continue
-            if title not in by_title:
+            session = by_title.get(normalize_group_title(title))
+            if session is None:
                 warnings.append(f"集団・少人数受講者 {row}行: 日程にないタイトルです（{title}）")
                 continue
-            if student_name not in enrolled[title]:
-                enrolled[title].append(student_name)
+            if student_name not in enrolled[session.title]:
+                enrolled[session.title].append(student_name)
     by_student_slot: dict[tuple[str, Slot], list[str]] = {}
     for session in sessions:
         for student_name in enrolled[session.title]:
@@ -1647,17 +2120,17 @@ def _blank(value) -> bool:
     return value is None or str(value).strip() == ""
 
 
-def _group_slot(raw_date, raw_period, year: int) -> Slot | None:
+def _group_slot(raw_date, raw_period, course_start: date) -> Slot | None:
     period = _as_int(raw_period)
     if period is None or not 1 <= period <= 8:
         return None
-    day = _flexible_date(raw_date, year)
+    day = _flexible_date(raw_date, course_start)
     if day is None:
         return None
     return Slot(day, period)
 
 
-def _flexible_date(value, year: int) -> date | None:
+def _flexible_date(value, course_start: date) -> date | None:
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -1675,7 +2148,10 @@ def _flexible_date(value, year: int) -> date | None:
             parsed = datetime.strptime(text, fmt)
         except ValueError:
             continue
-        return date(year, parsed.month, parsed.day)
+        day = date(course_start.year, parsed.month, parsed.day)
+        if day < course_start:
+            day = date(course_start.year + 1, parsed.month, parsed.day)
+        return day
     return None
 
 
@@ -1718,7 +2194,7 @@ def _as_int(value) -> int | None:
         return None
     if isinstance(value, str):
         text = value.strip()
-        if text == "":
+        if text == "" or text.upper() in {"NULL", "NONE", "NA", "N/A", "-"}:
             return None
         return int(float(text))
     return int(value)
@@ -1738,8 +2214,12 @@ def _as_date(value) -> date:
     raise ValueError(f"日付として読めません: {value}")
 
 
-def _slot_from_header(header: str, year: int) -> Slot:
+def _slot_from_header(header: str, course_start: date) -> Slot:
+    """d_MMDD_P。開始より前の月日は翌年（冬期の1月など）。"""
     _, mmdd, period = header.split("_")
     month = int(mmdd[:2])
     day = int(mmdd[2:])
-    return Slot(date(year, month, day), int(period))
+    parsed = date(course_start.year, month, day)
+    if parsed < course_start:
+        parsed = date(course_start.year + 1, month, day)
+    return Slot(parsed, int(period))

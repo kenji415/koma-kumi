@@ -1,17 +1,18 @@
-# JDB にログインし、生徒属性の R列=生徒番号・S列=現状の担当講師 を記入する。
+# JDB にログインし、生徒属性の S列=生徒番号・T列=担当講師・AD列=男女 を記入する。
 # 起動: .\.venv311\Scripts\python.exe fill_teachers_from_jdb.py
 # 参照: Desktop/rpa の生徒リスト追記・アンケートURL（ログイン・検索・授業一覧）
 #
-# 流れ:
-#   1. 最初に「何年何月の授業履歴を見るか」を聞く
-#   2. コマ組みシートの生徒属性・生徒アンケートを読む（S列が空の行だけ）
-#   3. RPAシートのアカウント B3/C3 で JDB ログイン
-#   4. 生徒名で検索（スペースなしなら全角空きを挟んで再試行）
-#   5. 生徒ページ下部アンケートの hash が生徒アンケート B列と一致すれば本人
-#   6. 授業一覧で指定年月を選び、科目:講師 形態 校舎 を S列へ書く
-#   7. 見つからない生徒は空欄のまま → 再実行で空欄だけ埋め直す
+# モード:
+#   1. 該当月全生徒入力 … 指定月の授業履歴で、シート上の全生徒を入力（埋まっていても上書き）
+#   2. 追記             … 追記月を確認 → 空欄がある生徒だけ絞ってから検索・追記（埋まっている列は触らない）
 #
-# オプション: --ym 2025/3 / --force で S列済みも上書き / --limit N
+# 流れ:
+#   1. モードを選ぶ
+#   2. 授業履歴の年月を確認する
+#   3. 対象生徒を決める（全生徒 or 空欄ありだけ）→ その後に検索開始
+#   4. RPAシートのアカウント B3/C3 で JDB ログイン → 検索・記入
+#
+# オプション: --mode all|append / --ym 2025/3 / --limit N
 
 from __future__ import annotations
 
@@ -48,14 +49,17 @@ SCOPE = [
 ]
 JDB_HOME = "https://jukendoctor.site/index.php"
 SURVEY_TABLE = '//*[@id="page-content"]/div[3]/div[2]/table/tbody'
+GENDER_XPATH = '//*[@id="page-content"]/section/div/div[3]/div[1]/span[4]'
 SUBJECTS = ("算数", "国語", "理科", "社会", "英語")
 ATTR_SHEET = "生徒属性"
 SURVEY_SHEET = "生徒アンケート"
 ACCOUNT_SHEET = "アカウント"
 CODE_HEADER = "生徒番号"
-TEACHER_HEADER = "現状の担当講師"
-CODE_COL = 18  # R
-TEACHER_COL = 19  # S
+TEACHER_HEADER = "担当講師"
+GENDER_HEADER = "男女"
+CODE_COL = 19  # S
+TEACHER_COL = 20  # T
+GENDER_COL = 30  # AD
 
 
 def say(msg: str) -> None:
@@ -193,28 +197,39 @@ def load_survey_hashes(ws) -> dict[str, set[str]]:
     return found
 
 
-def load_attr_targets(ws, *, force: bool) -> list[dict]:
-    """S列が空の行だけ対象。再実行で空欄を埋め直す。"""
+def load_attr_targets(ws, *, mode: str) -> list[dict]:
+    """mode=all は全生徒、mode=append は空欄がある生徒だけ。"""
     rows = ws.get_all_values()
     headers = header_map(rows)
     name_i = headers.get("生徒名", 1)
     code_i = headers.get(CODE_HEADER, CODE_COL - 1)
     teacher_i = headers.get(TEACHER_HEADER, TEACHER_COL - 1)
-    # 見出しが別名でも S列を拾う
+    gender_i = headers.get(GENDER_HEADER, GENDER_COL - 1)
+    # 見出しが別名でも担当講師列を拾う
     if TEACHER_HEADER not in headers:
-        for alias in ("担当講師", "現状担当講師"):
+        for alias in ("現状の担当講師", "現状担当講師"):
             if alias in headers:
                 teacher_i = headers[alias]
                 break
+    full = mode == "all"
     targets = []
     for row_no, row in enumerate(rows[1:], start=2):
         raw_name = (row[name_i] if name_i < len(row) else "").strip()
         if not raw_name or norm_key(raw_name) == "デフォルト":
             continue
         current_teachers = (row[teacher_i] if teacher_i < len(row) else "").strip()
-        if current_teachers and not force:
-            continue
+        current_gender = (row[gender_i] if gender_i < len(row) else "").strip()
         current_code = (row[code_i] if code_i < len(row) else "").strip()
+        if full:
+            need_teachers = True
+            need_gender = True
+            need_scode = True
+        else:
+            need_teachers = not current_teachers
+            need_gender = not current_gender
+            need_scode = not current_code
+            if not need_teachers and not need_gender and not need_scode:
+                continue
         targets.append(
             {
                 "row_no": row_no,
@@ -222,6 +237,10 @@ def load_attr_targets(ws, *, force: bool) -> list[dict]:
                 "scode": current_code,
                 "code_col": code_i + 1,
                 "teacher_col": teacher_i + 1,
+                "gender_col": gender_i + 1,
+                "need_scode": need_scode,
+                "need_teachers": need_teachers,
+                "need_gender": need_gender,
             }
         )
     return targets
@@ -249,13 +268,36 @@ def format_ym(year: int, month: int) -> str:
     return f"{year:04d}-{month:02d}"
 
 
-def ask_lesson_month(*, default: tuple[int, int] | None = None) -> tuple[int, int]:
+def ask_mode() -> str:
+    """1=該当月全生徒入力 / 2=追記。"""
+    while True:
+        try:
+            raw = input("モードは？（1: 該当月全生徒入力 / 2: 追記）: ").strip()
+        except EOFError:
+            return "append"
+        key = re.sub(r"[\s\u3000]+", "", raw)
+        if key in {"1", "全", "全生徒", "全生徒入力", "all"}:
+            return "all"
+        if key in {"2", "追", "追記", "append"}:
+            return "append"
+        say("1 か 2 で選んでください。")
+
+
+def ask_lesson_month(
+    *,
+    default: tuple[int, int] | None = None,
+    mode: str = "append",
+) -> tuple[int, int]:
     today = date.today()
     fallback = default or (today.year, today.month)
     hint = f"{fallback[0]}/{fallback[1]}"
+    if mode == "all":
+        prompt = f"該当月の授業履歴は？（例: 2025/3、空欄なら {hint}）: "
+    else:
+        prompt = f"追記に使う授業履歴の年月は？（例: 2025/3、空欄なら {hint}）: "
     while True:
         try:
-            raw = input(f"授業履歴の年月は？（例: 2025/3、空欄なら {hint}）: ").strip()
+            raw = input(prompt).strip()
         except EOFError:
             return fallback
         if not raw:
@@ -267,15 +309,17 @@ def ask_lesson_month(*, default: tuple[int, int] | None = None) -> tuple[int, in
 
 
 def ensure_attr_headers(ws) -> None:
-    """R/S 見出しが空なら生徒番号・現状の担当講師を書く。"""
+    """S/T/AD 見出しが空なら生徒番号・担当講師・男女を書く。"""
     header = ws.row_values(1)
-    while len(header) < TEACHER_COL:
+    while len(header) < GENDER_COL:
         header.append("")
     updates = []
     if not str(header[CODE_COL - 1] if len(header) >= CODE_COL else "").strip():
-        updates.append({"range": "R1", "values": [[CODE_HEADER]]})
+        updates.append({"range": "S1", "values": [[CODE_HEADER]]})
     if not str(header[TEACHER_COL - 1] if len(header) >= TEACHER_COL else "").strip():
-        updates.append({"range": "S1", "values": [[TEACHER_HEADER]]})
+        updates.append({"range": "T1", "values": [[TEACHER_HEADER]]})
+    if not str(header[GENDER_COL - 1] if len(header) >= GENDER_COL else "").strip():
+        updates.append({"range": "AD1", "values": [[GENDER_HEADER]]})
     if updates:
         ws.batch_update(updates, value_input_option="USER_ENTERED")
 
@@ -417,9 +461,14 @@ def find_student_by_hash(
     name: str,
     expected_hashes: set[str],
 ) -> tuple[str, str]:
-    """名前ゆれで検索し、アンケート hash が一致する生徒番号を返す。"""
+    """名前ゆれで検索し、生徒番号を返す。
+
+    hash があるときはアンケート hash で本人確認する。
+    hash がなくても属性の氏名で候補を特定できれば進める。
+    """
     tried_scodes: set[str] = set()
     last_error = "検索結果なし"
+    want_name = norm_key(name)
     for query in name_search_queries(name):
         say(f"  検索: {query!r}")
         rows = open_search(driver, wait, query)
@@ -434,6 +483,14 @@ def find_student_by_hash(
             if scode and scode in tried_scodes:
                 continue
             candidates.append((scode, label))
+        # hash なしのときは同名候補を優先する
+        if not expected_hashes:
+            exact = [(scode, label) for scode, label in candidates if norm_key(label) == want_name]
+            if len(exact) == 1:
+                candidates = exact
+            elif len(exact) > 1:
+                last_error = f"同名が複数います（hashなし）: {name}"
+                continue
         for scode, label in candidates:
             if scode and scode in tried_scodes:
                 continue
@@ -453,13 +510,25 @@ def find_student_by_hash(
                 last_error = f"候補再取得失敗 ({label})"
                 continue
             click_result_row(driver, target)
-            page_hashes = extract_hashes_from_page(driver)
-            if hashes_match(page_hashes, expected_hashes):
+            if expected_hashes:
+                page_hashes = extract_hashes_from_page(driver)
+                if hashes_match(page_hashes, expected_hashes):
+                    code = scode or page_scode(driver)
+                    if not code:
+                        raise RuntimeError("hash は一致しましたが生徒番号が読めません")
+                    return code, query
+                last_error = f"hash不一致 ({label})"
+            else:
+                if norm_key(label) != want_name and len(candidates) > 1:
+                    last_error = f"氏名不一致 ({label})"
+                    driver.get(JDB_HOME)
+                    wait.until(EC.presence_of_element_located((By.ID, "top-search")))
+                    continue
                 code = scode or page_scode(driver)
                 if not code:
-                    raise RuntimeError("hash は一致しましたが生徒番号が読めません")
+                    raise RuntimeError("氏名は一致しましたが生徒番号が読めません")
+                say(f"  hashなしのため氏名で採用: {label}")
                 return code, query
-            last_error = f"hash不一致 ({label})"
             # 次候補へ戻るときだけホームへ。ヒットなしの次クエリは検索欄をそのまま使う。
             driver.get(JDB_HOME)
             wait.until(EC.presence_of_element_located((By.ID, "top-search")))
@@ -620,14 +689,36 @@ def normalize_form(raw: str, course: str = "") -> str:
 
 
 def normalize_subject(raw: str) -> str:
-    """既知科目だけ返す。見出し行の「教科」「科目」などは空。"""
+    """既知科目だけ返す。数学は算数。見出し行の「教科」「科目」などは空。"""
     text = re.sub(r"[\s\u3000]+", "", raw or "")
     if text in {"", "科目", "教科"}:
         return ""
+    if "数学" in text:
+        return "算数"
     for subject in SUBJECTS:
         if subject in text:
             return subject
+    if text == "英" or text.startswith("英"):
+        return "英語"
     return ""
+
+
+def normalize_gender(raw: str) -> str:
+    """JDBの男女表記をシート用に直す。男性→男 / 女性→女。"""
+    text = re.sub(r"[\s\u3000]+", "", raw or "")
+    if "男" in text:
+        return "男"
+    if "女" in text:
+        return "女"
+    return ""
+
+
+def page_gender(driver: webdriver.Chrome) -> str:
+    try:
+        raw = (driver.find_element(By.XPATH, GENDER_XPATH).text or "").strip()
+    except Exception:
+        return ""
+    return normalize_gender(raw)
 
 
 def skip_assignment_course(course: str) -> bool:
@@ -663,7 +754,7 @@ def collect_teacher_assignments(snapshot: dict) -> list[tuple[str, str, str, str
         course = cell(course_i)
         if skip_assignment_course(course):
             continue
-        subject = normalize_subject(cell(subject_i))
+        subject = normalize_subject(cell(subject_i)) or normalize_subject(course)
         teacher_raw = cell(teacher_i)
         if not teacher_raw or teacher_raw in {"講師", "先生"}:
             continue
@@ -722,7 +813,9 @@ def process_student(
     year: int,
     month: int,
     existing_scode: str = "",
-) -> tuple[str, str]:
+    need_teachers: bool = True,
+    need_gender: bool = True,
+) -> tuple[str, str, str]:
     if existing_scode:
         scode = existing_scode.strip()
         say(f"  既存の生徒番号を使用: {scode}")
@@ -731,6 +824,15 @@ def process_student(
         scode, used_query = find_student_by_hash(driver, wait, name, expected_hashes)
         say(f"  一致: 生徒番号 {scode}（検索語 {used_query!r}）")
         open_student_by_scode(driver, scode)
+    gender = ""
+    if need_gender:
+        gender = page_gender(driver)
+        if gender:
+            say(f"  男女: {gender}")
+        else:
+            say("  男女: 取得できず")
+    if not need_teachers:
+        return scode, "", gender
     open_lesson_list(driver)
     ym = set_lesson_month(driver, year, month)
     say(f"  授業一覧月: {ym}")
@@ -738,10 +840,10 @@ def process_student(
     assignments = collect_teacher_assignments(snapshot)
     text = format_assignments(assignments)
     if not text:
-        say("  この月に授業なし → S列は空欄のまま")
-        return scode, ""
+        say("  この月に授業なし → T列は空欄のまま")
+        return scode, "", gender
     say(f"  担当: {text}")
-    return scode, text
+    return scode, text, gender
 
 
 def cell_update(row_no: int, col: int, value: str) -> dict:
@@ -753,10 +855,28 @@ def cell_update(row_no: int, col: int, value: str) -> dict:
     }
 
 
+def parse_mode(raw: str) -> str | None:
+    key = re.sub(r"[\s\u3000]+", "", (raw or "").strip().lower())
+    if key in {"1", "all", "全", "全生徒", "全生徒入力"}:
+        return "all"
+    if key in {"2", "append", "追", "追記"}:
+        return "append"
+    return None
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="JDBから生徒属性の担当講師を記入")
+    parser = argparse.ArgumentParser(description="JDBから生徒属性の担当講師・男女を記入")
+    parser.add_argument(
+        "--mode",
+        default="",
+        help="all=該当月全生徒入力 / append=追記。省略時は起動時に質問",
+    )
     parser.add_argument("--ym", default="", help="授業履歴の年月（例: 2025/3）。省略時は起動時に質問")
-    parser.add_argument("--force", action="store_true", help="S列記入済みも上書き")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="（互換）該当月全生徒入力と同じ。--mode all を推奨",
+    )
     parser.add_argument("--limit", type=int, default=0, help="処理件数の上限")
     parser.add_argument("--name", default="", help="特定の生徒名だけ処理")
     return parser.parse_args()
@@ -764,6 +884,19 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.mode:
+        mode = parse_mode(args.mode)
+        if mode is None:
+            say(f"--mode の値が読めません: {args.mode}（all か append）")
+            pause_exit()
+            return 1
+    elif args.force:
+        mode = "all"
+    else:
+        mode = ask_mode()
+    mode_label = "該当月全生徒入力" if mode == "all" else "追記"
+    say(f"モード: {mode_label}")
+
     if args.ym:
         parsed = parse_year_month(args.ym)
         if parsed is None:
@@ -772,7 +905,7 @@ def main() -> int:
             return 1
         year, month = parsed
     else:
-        year, month = ask_lesson_month()
+        year, month = ask_lesson_month(mode=mode)
     say(f"授業履歴: {year}年{month}月")
 
     gc = gspread_client()
@@ -785,7 +918,8 @@ def main() -> int:
     attr_ws = koma_wb.worksheet(ATTR_SHEET)
     ensure_attr_headers(attr_ws)
     hashes = load_survey_hashes(survey_ws)
-    targets = load_attr_targets(attr_ws, force=args.force)
+    say("対象生徒をシートから絞っています…")
+    targets = load_attr_targets(attr_ws, mode=mode)
     if args.name:
         want = norm_key(args.name)
         targets = [item for item in targets if norm_key(item["name"]) == want]
@@ -794,15 +928,23 @@ def main() -> int:
 
     say(f"コマ組みシート: {sheet_id()}")
     say(f"RPAシート: {rpa_id}")
-    say(f"対象（S列空欄）: {len(targets)}人 / アンケートhash: {sum(len(v) for v in hashes.values())}件")
+    if mode == "all":
+        say(f"対象（全生徒）: {len(targets)}人 / アンケートhash: {sum(len(v) for v in hashes.values())}件")
+    else:
+        say(f"対象（空欄あり）: {len(targets)}人 / アンケートhash: {sum(len(v) for v in hashes.values())}件")
     say(f"ログイン: {user}")
     if not targets:
-        say("記入対象の生徒がいません（S列が空の行だけ処理します。済みを含めるなら --force）")
+        if mode == "all":
+            say("記入対象の生徒がいません")
+        else:
+            say("記入対象の生徒がいません（S/T/AD がすべて埋まっている行は追記モードでは飛ばします）")
         pause_exit()
         return 0
+    say("検索を開始します")
 
     driver = None
-    ok = 0
+    ok_teachers = 0
+    ok_gender = 0
     missed: list[str] = []
     updates: list[dict] = []
     try:
@@ -815,12 +957,9 @@ def main() -> int:
             expected = hashes.get(key, set())
             say(f"処理: 行{item['row_no']} {name}")
             if not expected and not item.get("scode"):
-                message = "生徒アンケートに hash がありません"
-                say(f"  空欄のまま: {message}")
-                missed.append(f"行{item['row_no']} {name}: {message}")
-                continue
+                say("  生徒アンケートに hash なし → 属性の氏名で検索します")
             try:
-                scode, teachers = process_student(
+                scode, teachers, gender = process_student(
                     driver,
                     wait,
                     name,
@@ -828,15 +967,26 @@ def main() -> int:
                     year=year,
                     month=month,
                     existing_scode=str(item.get("scode") or ""),
+                    need_teachers=bool(item.get("need_teachers", True)),
+                    need_gender=bool(item.get("need_gender", True)),
                 )
-                updates.append(cell_update(item["row_no"], item["code_col"], scode))
-                if teachers:
-                    updates.append(cell_update(item["row_no"], item["teacher_col"], teachers))
-                    ok += 1
-                else:
-                    # 生徒は特定できたが指定月に授業なし → Rだけ書き、Sは空欄
-                    say("  S列は空欄のまま残します")
-                    missed.append(f"行{item['row_no']} {name}: {year}年{month}月の授業なし")
+                # 空欄の列だけ書く。埋まっている列は上書きしない
+                if item.get("need_scode", True) and scode:
+                    updates.append(cell_update(item["row_no"], item["code_col"], scode))
+                if item.get("need_teachers", True):
+                    if teachers:
+                        updates.append(cell_update(item["row_no"], item["teacher_col"], teachers))
+                        ok_teachers += 1
+                    else:
+                        say("  T列は空欄のまま残します")
+                        missed.append(f"行{item['row_no']} {name}: {year}年{month}月の授業なし")
+                if item.get("need_gender", True):
+                    if gender:
+                        updates.append(cell_update(item["row_no"], item["gender_col"], gender))
+                        ok_gender += 1
+                    else:
+                        say("  AD列は空欄のまま残します")
+                        missed.append(f"行{item['row_no']} {name}: 男女が取得できません")
             except Exception as exc:
                 say(f"  空欄のまま: {exc}")
                 missed.append(f"行{item['row_no']} {name}: {exc}")
@@ -848,7 +998,7 @@ def main() -> int:
         if updates:
             attr_ws.batch_update(updates, value_input_option="USER_ENTERED")
         say()
-        say(f"S列記入 {ok}件 / 空欄のまま {len(missed)}件")
+        say(f"T列記入 {ok_teachers}件 / AD列記入 {ok_gender}件 / 空欄のまま {len(missed)}件")
         for line in missed:
             say(f"  {line}")
         return 0

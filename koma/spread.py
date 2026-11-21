@@ -67,8 +67,8 @@ def apportion(total: int, weights: list[int]) -> list[int]:
 def _pack_per_day(student: Student) -> int:
     cap = student.limits.max_per_day
     if cap is None or cap < 1:
-        return 8
-    return cap
+        return 4
+    return min(cap, 4)
 
 
 def build_spread_profiles(students: list[Student], start: date, end: date) -> dict[str, SpreadProfile]:

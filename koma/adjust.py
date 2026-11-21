@@ -7,8 +7,9 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
-from koma.calendar_html import read_timetable
-from koma.model import Role, Survey
+from koma.calendar_html import read_timetable, student_group_requests
+from koma.desks import ol_desk_problem
+from koma.model import Role, Student, Survey, Teacher
 from koma.ng_pairs import NgRules, alone_problem, employee_names, meet_problem
 from koma.student_attrs import attrs_payload
 
@@ -37,7 +38,13 @@ def slot_facts(survey: Survey) -> dict:
         teacher.name: "非常勤個別" if teacher.role == Role.PART_TIME else "常勤個別"
         for teacher in survey.teachers
     }
+    group_requests: dict[str, int] = {}
+    for session in survey.group_sessions:
+        name = session.teacher.name if session.teacher is not None else session.teacher_name
+        if name:
+            group_requests[name] = group_requests.get(name, 0) + 1
     return {
+        "courseName": survey.course.name,
         "students": students,
         "teachers": teachers,
         "desks": dict(survey.course.online_desk_limits),
@@ -46,12 +53,63 @@ def slot_facts(survey: Survey) -> dict:
             "teachers": sorted(teacher.name for teacher in survey.teachers),
             "students": sorted(student.name for student in survey.students),
             "teacherKinds": teacher_kinds,
+            "studentCampuses": {
+                student.name: list(student.campuses) for student in survey.students if student.campuses
+            },
         },
+        "assignedTeachers": {
+            student.name: {
+                subject: list(names) for subject, names in student.assigned_teachers.items() if names
+            }
+            for student in survey.students
+            if student.assigned_teachers
+        },
+        "teacherMeta": {
+            teacher.name: {
+                "role": teacher.role.value,
+                "campuses": list(teacher.work_campuses),
+                "gender": teacher.gender or "",
+            }
+            for teacher in survey.teachers
+        },
+        "studentGenders": {
+            student.name: student.gender
+            for student in survey.students
+            if student.gender
+        },
+        "outsideTeacherStudents": sorted(
+            student.name for student in survey.students if student.outside_teacher_request
+        ),
+        "outsideNominations": {
+            student.name: list(student.outside_nominations)
+            for student in survey.students
+            if student.outside_nominations
+        },
+        "surveyPendingStudents": sorted(
+            student.name for student in survey.students if student.source_id is None
+        ),
+        "surveyPendingTeachers": sorted(
+            teacher.name
+            for teacher in survey.teachers
+            if teacher.role == Role.PART_TIME and teacher.availability is None
+        ),
+        "studentMessages": {
+            student.name: student.message
+            for student in survey.students
+            if (student.message or "").strip()
+        },
+        "courseStart": survey.course.start.isoformat(),
+        "courseEnd": survey.course.end.isoformat(),
+        "employeeHolidayCount": int(survey.course.employee_holiday_count),
+        "groupRequests": group_requests,
+        "studentGroupRequests": student_group_requests(survey.group_sessions),
         "logins": [
             {
                 "name": account.name,
                 "username": account.username,
                 "canEdit": account.can_edit,
+                "canViewAll": bool(account.can_view_all or account.can_edit),
+                "canSaveAttrs": bool(account.can_save_attrs or account.can_edit),
                 "password": account.password,
             }
             for account in survey.logins
@@ -91,6 +149,8 @@ def move_problem(
     desks: dict[str, int],
     ng: dict | None = None,
     employees: list[str] | None = None,
+    teachers: dict[str, Teacher] | None = None,
+    students: dict[str, Student] | None = None,
 ) -> str:
     """動かせない理由。空なら動かしてよい。コマ数や連続、空きの上限は見ない。"""
     if lesson.get("kind") not in _MOVABLE:
@@ -107,6 +167,8 @@ def move_problem(
         desks=desks,
         ng=ng,
         employees=employees,
+        teachers=teachers,
+        students=students,
     )
 
 
@@ -120,6 +182,8 @@ def swap_problem(
     desks: dict[str, int],
     ng: dict | None = None,
     employees: list[str] | None = None,
+    teachers: dict[str, Teacher] | None = None,
+    students: dict[str, Student] | None = None,
 ) -> str:
     """2コマを入れ替えてよいか。相手が空ける時限は、入れ替え後の位置で見る。"""
     if left is right:
@@ -150,6 +214,8 @@ def swap_problem(
         desks=desks,
         ng=ng,
         employees=employees,
+        teachers=teachers,
+        students=students,
     )
     if first:
         return _named(left, first)
@@ -163,10 +229,19 @@ def swap_problem(
         desks=desks,
         ng=ng,
         employees=employees,
+        teachers=teachers,
+        students=students,
     )
     if second:
         return _named(right, second)
     return ""
+
+
+def _people_maps(survey: Survey) -> tuple[dict[str, Teacher], dict[str, Student]]:
+    return (
+        {teacher.name: teacher for teacher in survey.teachers},
+        {student.name: student for student in survey.students},
+    )
 
 
 def apply_move(path: Path, survey: Survey, spec: dict) -> str:
@@ -176,6 +251,7 @@ def apply_move(path: Path, survey: Survey, spec: dict) -> str:
     if lesson is None:
         return "その授業が見つかりません"
     facts = slot_facts(survey)
+    teachers, students = _people_maps(survey)
     destination = date.fromisoformat(spec["to"]["date"])
     period = int(spec["to"]["period"])
     reason = move_problem(
@@ -188,6 +264,8 @@ def apply_move(path: Path, survey: Survey, spec: dict) -> str:
         desks=facts["desks"],
         ng=facts.get("ng"),
         employees=facts.get("employees"),
+        teachers=teachers,
+        students=students,
     )
     if reason:
         return reason
@@ -203,6 +281,7 @@ def apply_swap(path: Path, survey: Survey, spec: dict) -> str:
     if left is None or right is None:
         return "その授業が見つかりません"
     facts = slot_facts(survey)
+    teachers, students = _people_maps(survey)
     reason = swap_problem(
         entries,
         left,
@@ -212,6 +291,8 @@ def apply_swap(path: Path, survey: Survey, spec: dict) -> str:
         desks=facts["desks"],
         ng=facts.get("ng"),
         employees=facts.get("employees"),
+        teachers=teachers,
+        students=students,
     )
     if reason:
         return reason
@@ -274,6 +355,7 @@ def apply_add(path: Path, survey: Survey, spec: dict) -> str:
     }
     entries = read_timetable(path)
     facts = slot_facts(survey)
+    teachers, students = _people_maps(survey)
     reason = _slot_problem(
         entries,
         lesson,
@@ -284,6 +366,8 @@ def apply_add(path: Path, survey: Survey, spec: dict) -> str:
         desks=facts["desks"],
         ng=facts.get("ng"),
         employees=facts.get("employees"),
+        teachers=teachers,
+        students=students,
     )
     if reason:
         return reason
@@ -314,6 +398,7 @@ def apply_change(path: Path, survey: Survey, spec: dict) -> str:
     lesson["mode"] = mode
     lesson["campus"] = campus
     facts = slot_facts(survey)
+    teachers, students = _people_maps(survey)
     day = date.fromisoformat(lesson["date"])
     period = int(lesson["period"])
     reason = _slot_problem(
@@ -326,6 +411,8 @@ def apply_change(path: Path, survey: Survey, spec: dict) -> str:
         desks=facts["desks"],
         ng=facts.get("ng"),
         employees=facts.get("employees"),
+        teachers=teachers,
+        students=students,
     )
     if reason:
         lesson["subject"], lesson["mode"], lesson["campus"] = backup
@@ -345,6 +432,8 @@ def _slot_problem(
     desks: dict[str, int],
     ng: dict | None = None,
     employees: list[str] | None = None,
+    teachers: dict[str, Teacher] | None = None,
+    students: dict[str, Student] | None = None,
 ) -> str:
     if lesson.get("kind") not in _MOVABLE:
         return "このコマは動かせません"
@@ -373,16 +462,46 @@ def _slot_problem(
         return "隣のコマと校舎が違うので、移動の1コマがありません"
     if _travel_clash(entries, lesson, "teacher", teacher, day, period, campus):
         return "隣のコマと校舎が違うので、移動の1コマがありません"
-    if lesson.get("mode") == "オンライン" and campus in desks:
-        names = _online_teachers(entries, lesson, day, period, campus)
-        names.add(teacher)
-        if len(names) > desks[campus]:
-            return "OL卓が埋まっています"
+    # オンライン講師卓 + 対面と連続して校舎でOLを受ける生徒卓
+    picture: list[dict] = []
+    found = False
+    for row in entries:
+        if row is lesson:
+            moved = dict(lesson)
+            moved["date"] = day.isoformat()
+            moved["period"] = period
+            picture.append(moved)
+            found = True
+        else:
+            picture.append(row)
+    # 新規追加は entries にまだ無いので、置き先のコマを足して卓を数える
+    if not found:
+        moved = dict(lesson)
+        moved["date"] = day.isoformat()
+        moved["period"] = period
+        picture.append(moved)
+    desk_reason = ol_desk_problem(
+        picture,
+        desks,
+        day=day,
+        periods=[p for p in (period - 1, period, period + 1) if 1 <= p <= 8],
+    )
+    if desk_reason:
+        return desk_reason
     rules = NgRules.from_payload(ng)
     meet = meet_problem(entries, lesson, day, period, rules)
     if meet:
         return meet
-    alone = alone_problem(entries, lesson, day, period, rules, set(employees or ()))
+    alone = alone_problem(
+        entries,
+        lesson,
+        day,
+        period,
+        rules,
+        set(employees or ()),
+        teachers=teachers,
+        students=students,
+    )
     if alone:
         return alone
     return ""

@@ -8,7 +8,7 @@ from datetime import date
 from pathlib import Path
 
 from koma.adjust import slot_facts
-from koma.calendar_html import closed_marks, request_lines, write_calendar
+from koma.calendar_html import closed_marks, group_kind_map, request_lines, write_calendar
 from koma.campuses import decide_online_campus
 from koma.google_sheet import pull_survey_xlsx
 from koma.load_survey import load_survey
@@ -83,6 +83,8 @@ def run_chunk(
     seed: int,
     ng: dict | None = None,
     employees: list[str] | None = None,
+    teacher_meta: dict | None = None,
+    student_genders: dict | None = None,
 ) -> tuple[str, list[Placement]] | None:
     if not lessons:
         return "", []
@@ -104,6 +106,8 @@ def run_chunk(
         "seed": seed,
         "ng": ng or {},
         "employees": employees or [],
+        "teacher_meta": teacher_meta or {},
+        "student_genders": student_genders or {},
     }
     job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     if result_path.exists():
@@ -156,6 +160,8 @@ def place_batch(
     seed: int,
     ng: dict | None = None,
     employees: list[str] | None = None,
+    teacher_meta: dict | None = None,
+    student_genders: dict | None = None,
 ) -> list[Placement]:
     placed: list[Placement] = []
     queue = [lessons]
@@ -177,6 +183,8 @@ def place_batch(
             seed,
             ng=ng,
             employees=employees,
+            teacher_meta=teacher_meta,
+            student_genders=student_genders,
         )
         if result is None or (result[0] == "UNKNOWN" and len(current) > 1):
             if len(current) == 1:
@@ -290,7 +298,13 @@ def _slide_starts(survey, part_result, staff_placements, holidays, days, busy_te
         limits=limits,
         only_teachers=busy_teachers,
     )
-    moved = settled[len(holds) :]
+    remixed = mix_adjacent_subjects(
+        settled,
+        candidates,
+        online_desks=survey.course.online_desk_limits,
+        limits=limits,
+    )
+    moved = remixed[len(holds) :]
     part_count = len(part_result.placements) if part_result is not None else 0
     if part_result is not None:
         part_result.placements = moved[:part_count]
@@ -356,8 +370,17 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
     employee_list = [
         teacher.name
         for teacher in survey.teachers
-        if teacher.role.value in {"社員", "校長"}
+        if teacher.role.value in {"社員", "校長", "管理"}
     ]
+    teacher_meta = {
+        teacher.name: {"role": teacher.role.value, "gender": teacher.gender or ""}
+        for teacher in survey.teachers
+    }
+    student_genders = {
+        student.name: student.gender
+        for student in survey.students
+        if student.gender
+    }
     staff_placements: list[Placement] = []
     counts: list[tuple[str, int, int]] = []
     busy_teachers: set[str] = set()
@@ -410,6 +433,8 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
                     seed,
                     ng=ng_payload,
                     employees=employee_list,
+                    teacher_meta=teacher_meta,
+                    student_genders=student_genders,
                 )
             )
             staff_so_far = staff_placements + placed_here
@@ -430,6 +455,7 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
         request_lines(survey.students),
         slot_facts(survey),
         plan=plan,
+        group_kinds=group_kind_map(survey),
     )
     log(f"done {timetable}")
     log(f"calendar {calendar}")

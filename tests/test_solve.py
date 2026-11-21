@@ -64,6 +64,35 @@ def test_one_teacher_cannot_take_two_lessons_at_once():
     assert len(result.unplaced) == 1
 
 
+def test_subject_cover_prefers_one_each_student_over_two_for_one():
+    day = date(2026, 7, 21)
+    slots = [Slot(day, 1), Slot(day, 2)]
+    a0 = Lesson("A|算数|0", "生徒A", "講師", "算数", Mode.FACE, "四谷本部校")
+    a1 = Lesson("A|算数|1", "生徒A", "講師", "算数", Mode.FACE, "四谷本部校")
+    b0 = Lesson("B|国語|0", "生徒B", "講師", "国語", Mode.FACE, "四谷本部校")
+    candidates = {lesson.id: slots for lesson in (a0, a1, b0)}
+    result = solve([a0, a1, b0], candidates, gap_weight=0)
+    placed = {(item.lesson.student, item.lesson.subject) for item in result.placements}
+    assert result.placed_count == 2
+    assert placed == {("生徒A", "算数"), ("生徒B", "国語")}
+
+
+def test_subject_cover_prefers_two_subjects_for_same_student():
+    day = date(2026, 7, 21)
+    slots = [Slot(day, 1), Slot(day, 2)]
+    sansu0 = Lesson("A|算数|0", "生徒A", "講師", "算数", Mode.FACE, "四谷本部校")
+    sansu1 = Lesson("A|算数|1", "生徒A", "講師", "算数", Mode.FACE, "四谷本部校")
+    kokugo = Lesson("A|国語|0", "生徒A", "講師", "国語", Mode.FACE, "四谷本部校")
+    result = solve(
+        [sansu0, sansu1, kokugo],
+        {lesson.id: slots for lesson in (sansu0, sansu1, kokugo)},
+        gap_weight=0,
+    )
+    subjects = {item.lesson.subject for item in result.placements}
+    assert result.placed_count == 2
+    assert subjects == {"算数", "国語"}
+
+
 def test_online_only_slot_rejects_face_and_accepts_online():
     face_slot = Slot(date(2026, 7, 21), 1)
     online_slot = Slot(date(2026, 7, 21), 2)
@@ -1039,6 +1068,33 @@ def test_online_desk_cap_counts_a_fixed_lesson():
         online_desks={"四谷本部校": 1},
     )
     assert result.placements[0].slot == other
+
+
+def test_online_desk_cap_counts_student_with_adjacent_face():
+    """固定の対面隣でOLを置くと生徒卓が立つので、上限1では講師OLを置けない。"""
+    day = date(2026, 7, 21)
+    online_slot = Slot(day, 2)
+    other_day = Slot(date(2026, 7, 22), 2)
+    face = Placement(
+        Lesson("face", "生徒A", "講師F", "国語", Mode.FACE, "四谷本部校"),
+        Slot(day, 1),
+    )
+    online = Lesson("ol", "生徒A", "講師A", "算数", Mode.ONLINE, "四谷本部校")
+    extra = Lesson("ol2", "生徒B", "講師B", "算数", Mode.ONLINE, "四谷本部校")
+    # 上限1: 生徒AのOLは生徒卓+講師卓で2必要なので other_day へ、または不置
+    result = solve(
+        [online, extra],
+        {
+            online.id: [online_slot, other_day],
+            extra.id: [online_slot],
+        },
+        fixed=[face],
+        online_desks={"四谷本部校": 1},
+    )
+    by_id = {item.lesson.id: item.slot for item in result.placements}
+    # 同じ枠に両方は置けない。生徒Aは隣対面があるので online_slot に置くと卓2必要
+    assert by_id.get("ol2") == online_slot
+    assert by_id.get("ol") == other_day
 
 
 def test_teacher_block_slides_to_end_at_period_eight():

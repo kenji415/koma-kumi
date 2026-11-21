@@ -183,8 +183,16 @@ def test_group_schedule_matches_title_and_keeps_exact_characters(tmp_path):
     kokugo = next(session for session in survey.group_sessions if session.title == "国語基礎➀")
     assert kokugo.students == ("四谷の生徒",)
     assert any("8/93" in warning for warning in survey.warnings)
-    assert any("算数応用①" in warning and "日程にない" in warning for warning in survey.warnings)
+    # ① と ➀ は同じタイトルとして突合する
+    assert not any("算数応用①" in warning and "日程にない" in warning for warning in survey.warnings)
     assert any("重なっています" in warning for warning in survey.warnings)
+
+
+def test_normalize_group_title_unifies_circled_digits():
+    from koma.load_survey import normalize_group_title
+
+    assert normalize_group_title("6年国語　記述①") == normalize_group_title("6年国語 記述➀")
+    assert normalize_group_title("5年国語④") == normalize_group_title("5年国語➃")
 
 
 def test_later_survey_row_replaces_the_same_student(tmp_path):
@@ -237,6 +245,10 @@ def test_survey_name_uses_roster_full_name():
     assert matched is miyauchi
     matched, ambiguous = _match_teacher("岡﨑", teachers)
     assert matched is okazaki
+    kaida = Teacher(name="海田 真凛", family_name="海田", role=Role.EMPLOYEE, duties={})
+    matched, ambiguous = _match_teacher("海田　真凜", [kaida])
+    assert ambiguous is False
+    assert matched is kaida
     matched, ambiguous = _match_teacher("松浦、山崎先生、東先生", teachers)
     assert matched is None
     assert ambiguous is True

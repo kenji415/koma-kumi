@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 from koma.adjust import slot_facts
-from koma.calendar_html import closed_marks, request_lines, write_calendar
+from koma.calendar_html import closed_marks, group_kind_map, request_lines, write_calendar
 from koma.campuses import decide_online_campus
 from koma.load_survey import load_survey
 from openpyxl import Workbook
@@ -184,6 +184,7 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
                 spread=spread,
                 online_desks=survey.course.online_desk_limits,
                 teachers=by_teacher,
+                students={item.name: item for item in survey.students},
                 ng=getattr(survey, "ng", None),
                 gap_free_holes=free_holes,
             )
@@ -218,22 +219,33 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
         f"ほどほど: {sum(not profile.scatter and not profile.pack for profile in spread.values())}人。"
         f"固める: {sum(profile.pack for profile in spread.values())}人。",
         "  通塾頻度が空欄かほどほどなら、希望が期間の半分以下で通える日が足り、希望÷空枠が0.7以下の生徒は1日1コマにします。散らすと書いた生徒は同じです。固めると書いた生徒は、1日上限まで同じ日にまとめ、上限を超える分は別の日へ置きます。ほどほどの生徒は、別の科目と組めるところを先に使い、同じ科目が余ったら別の日へ1コマずつ散らします。散らせない分だけ同じ日に残します。",
-        "  連続上限か1日上限が空欄の生徒は、まず2コマまでで置き、入りきらない分だけ増やします。数字がある生徒はその数を超えません。",
-        "  空きコマ上限が空欄なら、授業と授業の間は1コマまでです。0は空きなし、最大は6です。",
+        "  連続上限か1日上限が空欄の生徒は、まず2コマまでで置き、入りきらない分だけ増やします。数字がある生徒はその数を超えません。未記入のときの1日の目安は4コマで、4より大きい記入があればその数で組みます。",
+        "  空きコマ上限は対面同士の限界です。空欄なら対面のあいだは1コマまで。0は空きなし、最大は6です。対面とOL、またはOL同士のあいだは、上限と5の大きい方まで空けてよいとします。",
+        "  コマ間自習は希望です。1 や 0-1・1-2 のように書きます。上限を超える希望は効きません。",
+        "  通塾が散らすでコマ間自習が1なら、日を散らしつつ、同じ日に続くときは1コマ空ける希望です（同日に引き寄せません）。",
+        "  対面OL優先は 対面 / OL / mix。どちらでもよいが寄せたいときの弱い希望です。mixは対面の日とOLの日を適度に使います。",
+        "  時間帯一定は 1-8 や 2-5 のように書く。その範囲で、できれば同じ時限に揃える弱い希望です（ばらけるより 2,2,3,2 のような並びを優先）。",
         "  どちらも空枠の多い週へ分け、期限日は希望ならその日までに寄せ、必須なら守ります。",
         "  希望曜日と希望時間帯は、入るならそこを優先します。講師の空きを埋める必要があれば、そちらを優先します。",
         "  非常勤の希望時間帯・待機可能間コマ・合計待機コマは講師属性から読み、希望時間帯は弱く寄せ、間コマは上限、合計待機は目安の空き数として使います。",
         "  NG組合せの二人きり対面NGは、同校舎同時限に他の対面講師か在籍社員がいれば可。顔合わせNGは同一校舎同時限の対面を禁じる。オンラインは見ない。",
+        "  講師属性が非常勤かつ男で、生徒属性が女の対面も同じ付き添いが必要（NG組合せに名前がなくても適用。社員・校長・管理は対象外）。",
         "  必ず入れる日程は必須、出来れば入れる日程は弱い希望です。日付だけでよく、時限・科目・講師・対面かOL・校舎は決まっているものだけ書きます。複数は読点かカンマでつなぎます。",
+        "  日程に 12/29 2コマ と書いたときは、その日に2コマ入れる希望として読みます（期間と同じ扱い）。",
         "  必ず入れる期間／出来れば入れる期間は、12/25-12/31 3コマ 算数 のように期間とコマ数を書きます。同一期間に複数条件も可。必須は必ず、出来ればは弱く寄せます。",
-        "  現状の担当講師は、算数:千葉　誠 対面 四谷校　国語:太田　陽光 対面 麻布十番校 のように書く。科目に1人ならアンケート講師名より優先し、OL希望も同じ講師で組む。複数担当は同一科目複数担当割り当てで内訳を書く。",
-        "  同一科目複数担当割り当ては、算数:吉岡3,江田6 や 国語:吉野 OL 2 森 対面 3 のように書く。合計が希望と違うときは比率で分け、片方の講師だけ書いてあるときは記入分を優先し残りをアンケートの講師へ回す。対面/OLを書いたときはそのコマを優先し、余りをアンケートの講師へ分ける。",
+        "  現状の担当講師は、算数:千葉　誠 対面 四谷校　国語:太田　陽光 対面 麻布十番校 のように書く。同じ科目を2人で持つときは 算数:A講師 対面 四谷校　B講師 対面 お茶の水校 のように続ける。組む講師はこの列（と複数担当）に書いた人だけ。アンケートだけの担当外指名は組まず、許可したら担当講師へ追記する。科目に1人ならOL希望も同じ講師で組む。",
+        "  コマ増減は 国語＋2,算数-1 や 各＋1 のように書く。プラスは希望コマを増やす。マイナスは減らしてもよい意向として読むが、組むときは極力減らさず希望コマを維持する。",
+        "  同一科目複数担当割り当ては、コマ数の按分用。算数:吉岡3,江田6 や 国語:吉野 OL 2 森 対面 3 のように書く。合計が希望と違うときは比率で分け、片方の講師だけ書いてあるときは記入分を優先し残りをアンケートの講師へ回す。対面/OLを書いたときはそのコマを優先し、余りをアンケートの講師へ分ける。",
         "  講師は、充足が半分を超える社員だけ空き1コマから詰める。7コマの日の隙間は、生徒を週へ散らす点より重くする。それより少ない社員は空き5コマと6コマだけを見る。授業を1つ落とすよりは間が空いても置く。",
         "  置き終わったあと、7コマ以上の日を減らします。6コマ以内で空きが1コマだけの日は潰しません。空きが2コマ以上続く日には、7コマ以上の日から授業を移して埋めます。",
         "  コマが半分以下の講師は、同じ科目が新たに隣り合わず、家庭の待機が増えないときだけ動かします。半分を超える社員は、家庭の空き上限の中で、長い日が減る方を優先します。",
         "  講師の固まりは、終わる時刻が8限に寄るように後ろへずらします。半分を超える社員は、長い日を減らしたあともう一度ずらします。その限が空いていない生徒は動かしません。",
-        "  オンラインは校舎ごとの最大OL卓数を超えないように置きます。卓は講師1人で1つです。",
+        "  オンラインは校舎ごとの最大OL卓数を超えないように置きます。卓はオンライン講師1人で1つ、加えて対面の直前／直後に校舎でOLを受ける生徒も1卓使います。",
+        "  対面とオンラインの連続（校舎でのOL受講）は基本的に避けます。希望コマが多く空枠が少ない家庭（散らさない判定）は、やむを得ず連続してもよいとします。",
+        "  前後倒しがありの生徒は、講習期間の前後に少し逃がせる前提で、競合時は最大3コマまで不足を許容し優先度を下げます（大量の未配置は避けます）。",
         "  期限科目の列はないので、期限は全科目にかけています。ほどほど以外は、同じ科目が隣になるのを今の時限の中で減らし、通う日は増やしません。ほどほどの余りは別の日へ散らし、散らせない分だけ同じ日に残します。連コマNGに書いた科目は禁止です。",
+        "  同じ科目の連コマは弱く避け、できれば違う科目を隣に並べます。",
+        "  連続希望科目は 国語 四谷本部校,算数 四谷本部校 のように書く。校舎を省略して 算数,国語 でも可。連コマになるとき、書いた科目どうしが隣に並ぶ弱い希望です（校舎指定時はその校舎）。",
         f"  集団日程と重なった個別: {len(placed_on_block)}",
         "",
         "  講師ごと",
@@ -386,6 +398,7 @@ def _staff_section(survey: Survey, part_result: SolveResult | None) -> list[str]
             spread=spread,
             online_desks=survey.course.online_desk_limits,
             teachers={item.name: item for item in survey.teachers},
+            students={item.name: item for item in survey.students},
             ng=getattr(survey, "ng", None),
         )
         placed_by_teacher[teacher.name] = placed.placed_count
@@ -433,6 +446,21 @@ def _placement_row(kind: str, placement: Placement) -> tuple:
     )
 
 
+def write_empty_timetable(path: Path) -> None:
+    """コマを組む前の空の時間割ブック。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "時間割"
+    _write_rows(sheet, [])
+    sheet.auto_filter.ref = sheet.dimensions
+    sheet.freeze_panes = "A2"
+    for column in ("A", "B", "C", "F", "G"):
+        sheet.column_dimensions[column].width = 18
+    book.save(path)
+
+
 def write_timetable(
     path: Path,
     survey: Survey,
@@ -453,7 +481,7 @@ def write_timetable(
         for student_name in people:
             rows.append(
                 (
-                    "集団・少人数",
+                    session.kind or "集団",
                     session.teacher_name,
                     day.isoformat(),
                     _WEEKDAYS[day.weekday()],
@@ -492,7 +520,14 @@ def main() -> None:
     timetable = Path(args.timetable)
     write_timetable(timetable, survey, part_result, holidays, staff_placements)
     calendar = timetable.with_name("カレンダー.html")
-    write_calendar(timetable, calendar, closed_marks(survey), request_lines(survey.students), slot_facts(survey))
+    write_calendar(
+        timetable,
+        calendar,
+        closed_marks(survey),
+        request_lines(survey.students),
+        slot_facts(survey),
+        group_kinds=group_kind_map(survey),
+    )
     print(destination)
     print(timetable)
     print(calendar)

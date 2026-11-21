@@ -25,20 +25,30 @@ from koma.model import (
     Teacher,
     WindowRequest,
 )
-from koma.ng_pairs import NgRules, employee_names, expanded_presence, is_alone_pair
+from koma.desks import ol_desk_ok_for_placements, placements_as_rows
+from koma.ng_pairs import NgRules, employee_names, expanded_presence, requires_chaperone
 
 
-def expand_lessons(contracts: list[Contract], *, online_campus: str | None = None) -> list[Lesson]:
+def expand_lessons(
+    contracts: list[Contract],
+    *,
+    online_campus: str | None = None,
+    student_campuses: dict[str, tuple[str, ...]] | None = None,
+) -> list[Lesson]:
     lessons: list[Lesson] = []
+    campuses_of = student_campuses or {}
     for contract in contracts:
         if contract.mode == Mode.FACE:
             if contract.campus is None:
                 continue
             campus = contract.campus
         else:
-            if online_campus is None:
+            campus = online_campus or decide_online_campus(
+                contract.teacher,
+                campuses_of.get(contract.student_name, ()),
+            )
+            if campus is None:
                 continue
-            campus = online_campus
         for index in range(contract.count):
             teacher_name = contract.teacher.name if contract.teacher is not None else contract.teacher_name
             lessons.append(
@@ -134,6 +144,10 @@ def _forbid_or_limit(model: cp_model.CpModel, variables: list, already: int, lim
     model.add(sum(variables) + already <= limit)
 
 
+# 1日上限が未記入／緩和で外れたときのシステム目安
+ABSOLUTE_MAX_PER_DAY = 4
+
+
 def _cap_holds(value: int | None, hard: bool, relax: bool) -> int | None:
     """空欄由来の上限は、入りきらなかった再配置では外す。記入済みはそのまま。"""
     if value is None:
@@ -141,6 +155,18 @@ def _cap_holds(value: int | None, hard: bool, relax: bool) -> int | None:
     if hard or not relax:
         return value
     return None
+
+
+def _daily_cap(rule: StudentLimits, relax: bool) -> int:
+    """記入の1日上限を優先。未記入や緩和で外れたときだけ目安4。"""
+    soft = _cap_holds(rule.max_per_day, rule.daily_hard, relax)
+    if soft is None:
+        return ABSOLUTE_MAX_PER_DAY
+    return soft
+
+
+# 対面同士は空きコマ上限（未記入→1）。対面↔OL / OL同士は最低この幅まで許容。
+_ONLINE_PAIR_GAP = 5
 
 
 def _widest_gap(periods: set[int]) -> int:
@@ -151,37 +177,120 @@ def _widest_gap(periods: set[int]) -> int:
     return max(right - left - 1 for left, right in zip(ordered, ordered[1:]))
 
 
+def _pair_gap_limit(left_mode: Mode, right_mode: Mode, max_gap: int) -> int:
+    """隣り合う2コマのあいだに許す空きコマ数。"""
+    if left_mode == Mode.FACE and right_mode == Mode.FACE:
+        return max_gap
+    return max(max_gap, _ONLINE_PAIR_GAP)
+
+
+def _gaps_within_limits(items: list[tuple[Lesson, int]], max_gap: int) -> bool:
+    """形態を踏まえた空き上限をすべて守っているか。"""
+    ordered = sorted(items, key=lambda item: item[1])
+    for (left, start), (right, end) in zip(ordered, ordered[1:]):
+        hole = end - start - 1
+        if hole > _pair_gap_limit(left.mode, right.mode, max_gap):
+            return False
+    return True
+
+
 def _limit_lesson_gaps(
     model: cp_model.CpModel,
     items: list[tuple[cp_model.IntVar, Lesson, Slot]],
     held: list[Placement],
     days: set[date],
     max_gap: int,
+    *,
+    mode_aware: bool = False,
 ) -> None:
-    """授業と授業の間の空きが上限を超える並びを禁じる。すでに固定で超えている日は崩さない。"""
+    """授業と授業の間の空きが上限を超える並びを禁じる。すでに固定で超えている日は崩さない。
+
+    mode_aware のとき、対面同士は max_gap、OLを含む隣同士は max(max_gap, 5)。
+    """
+    online_gap = max(max_gap, _ONLINE_PAIR_GAP) if mode_aware else max_gap
     for day in days:
-        fixed = {item.slot.period for item in held if item.slot.day == day}
-        by_period: dict[int, list] = {}
-        for variable, _lesson, slot in items:
-            if slot.day == day:
-                by_period.setdefault(slot.period, []).append(variable)
+        if not mode_aware:
+            fixed = {item.slot.period for item in held if item.slot.day == day}
+            by_period: dict[int, list] = {}
+            for variable, _lesson, slot in items:
+                if slot.day == day:
+                    by_period.setdefault(slot.period, []).append(variable)
+            for start in range(1, 8):
+                for end in range(start + 2, 9):
+                    if end - start - 1 <= max_gap:
+                        continue
+                    middle = range(start + 1, end)
+                    if start in fixed and end in fixed and not any(
+                        period in fixed or by_period.get(period) for period in middle
+                    ):
+                        continue
+                    parts = [
+                        _occupied(start, fixed, by_period),
+                        _occupied(end, fixed, by_period),
+                        *(-_occupied(period, fixed, by_period) for period in middle),
+                    ]
+                    if all(isinstance(part, int) for part in parts):
+                        continue
+                    model.add(sum(parts) <= 1)
+            continue
+
+        face_fixed = {
+            item.slot.period
+            for item in held
+            if item.slot.day == day and item.lesson.mode == Mode.FACE
+        }
+        online_fixed = {
+            item.slot.period
+            for item in held
+            if item.slot.day == day and item.lesson.mode == Mode.ONLINE
+        }
+        any_fixed = face_fixed | online_fixed
+        face_by: dict[int, list] = {}
+        online_by: dict[int, list] = {}
+        any_by: dict[int, list] = {}
+        for variable, lesson, slot in items:
+            if slot.day != day:
+                continue
+            any_by.setdefault(slot.period, []).append(variable)
+            if lesson.mode == Mode.FACE:
+                face_by.setdefault(slot.period, []).append(variable)
+            else:
+                online_by.setdefault(slot.period, []).append(variable)
         for start in range(1, 8):
             for end in range(start + 2, 9):
-                if end - start - 1 <= max_gap:
-                    continue
+                hole = end - start - 1
                 middle = range(start + 1, end)
-                if start in fixed and end in fixed and not any(
-                    period in fixed or by_period.get(period) for period in middle
-                ):
-                    continue
-                parts = [
-                    _occupied(start, fixed, by_period),
-                    _occupied(end, fixed, by_period),
-                    *(-_occupied(period, fixed, by_period) for period in middle),
-                ]
-                if all(isinstance(part, int) for part in parts):
-                    continue
-                model.add(sum(parts) <= 1)
+                middle_parts = tuple(
+                    -_occupied(period, any_fixed, any_by) for period in middle
+                )
+                pairs: list[tuple[set[int], dict[int, list], set[int], dict[int, list], int]] = []
+                if hole > max_gap:
+                    pairs.append((face_fixed, face_by, face_fixed, face_by, max_gap))
+                if hole > online_gap:
+                    pairs.extend(
+                        (
+                            (face_fixed, face_by, online_fixed, online_by, online_gap),
+                            (online_fixed, online_by, face_fixed, face_by, online_gap),
+                            (online_fixed, online_by, online_fixed, online_by, online_gap),
+                        )
+                    )
+                for start_fixed, start_by, end_fixed, end_by, _limit in pairs:
+                    if (
+                        start in start_fixed
+                        and end in end_fixed
+                        and not any(
+                            period in any_fixed or any_by.get(period) for period in middle
+                        )
+                    ):
+                        continue
+                    parts = [
+                        _occupied(start, start_fixed, start_by),
+                        _occupied(end, end_fixed, end_by),
+                        *middle_parts,
+                    ]
+                    if all(isinstance(part, int) for part in parts):
+                        continue
+                    model.add(sum(parts) <= 1)
 
 
 def _occupied(period: int, fixed: set[int], by_period: dict[int, list]):
@@ -219,12 +328,11 @@ def _apply_student_limits(
         items = grouped.get(name, [])
         held = fixed_by_student.get(name, [])
         days = {slot.day for _, _, slot in items} | {item.slot.day for item in held}
-        daily_cap = _cap_holds(rule.max_per_day, rule.daily_hard, relax)
-        if daily_cap is not None:
-            for day in days:
-                variables = [variable for variable, _, slot in items if slot.day == day]
-                already = len({item.slot.period for item in held if item.slot.day == day})
-                _forbid_or_limit(model, variables, already, daily_cap)
+        daily_cap = _daily_cap(rule, relax)
+        for day in days:
+            variables = [variable for variable, _, slot in items if slot.day == day]
+            already = len({item.slot.period for item in held if item.slot.day == day})
+            _forbid_or_limit(model, variables, already, daily_cap)
         consecutive_cap = _cap_holds(rule.max_consecutive, rule.consecutive_hard, relax)
         if consecutive_cap is not None:
             width = consecutive_cap + 1
@@ -244,7 +352,7 @@ def _apply_student_limits(
                         }
                     )
                     _forbid_or_limit(model, variables, already, consecutive_cap)
-        _limit_lesson_gaps(model, items, held, days, rule.max_gap)
+        _limit_lesson_gaps(model, items, held, days, rule.max_gap, mode_aware=True)
         for subject in rule.no_self_consecutive:
             for day in days:
                 for period in range(1, 8):
@@ -522,9 +630,591 @@ def _slot_matches_must(slot: Slot, must: MustPlacement) -> bool:
     return True
 
 
+def _study_gap_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    limits: dict[str, StudentLimits],
+    fixed: list[Placement],
+) -> list:
+    """コマ間自習（希望）。
+
+    下限が1以上なら、同日の連続（空き0）を減点する＝「続くなら空けて」。
+    散らす以外では、希望レンジの空きにも加点する。
+    散らすでは加点しない（同日に引き寄せない）。限界は空きコマ上限。
+    """
+    terms = []
+    extra = 0
+    by_student: dict[str, dict[date, dict[int, list]]] = {}
+    for (lesson_id, slot), variable in chosen.items():
+        student = lesson_by_id[lesson_id].student
+        by_student.setdefault(student, {}).setdefault(slot.day, {}).setdefault(slot.period, []).append(
+            variable
+        )
+    fixed_by: dict[str, dict[date, set[int]]] = {}
+    for item in fixed:
+        fixed_by.setdefault(item.lesson.student, {}).setdefault(item.slot.day, set()).add(
+            item.slot.period
+        )
+    for name, rule in limits.items():
+        if rule.study_gap_min is None or rule.study_gap_max is None:
+            continue
+        lo = rule.study_gap_min
+        hi = min(rule.study_gap_max, rule.max_gap)
+        scatter = rule.attendance == "scatter"
+        reward_preferred = not scatter and lo <= hi
+        days = set(by_student.get(name, ())) | set(fixed_by.get(name, ()))
+        for day in days:
+            by_period = by_student.get(name, {}).get(day, {})
+            held = fixed_by.get(name, {}).get(day, set())
+            if lo >= 1:
+                for period in range(1, 8):
+                    left = _occupied(period, held, by_period)
+                    right = _occupied(period + 1, held, by_period)
+                    if isinstance(left, int) and isinstance(right, int):
+                        if left >= 1 and right >= 1:
+                            terms.append(-_STUDY_ADJACENT_PENALTY)
+                        continue
+                    extra += 1
+                    left_on = model.new_bool_var(f"adjL{extra}")
+                    extra += 1
+                    right_on = model.new_bool_var(f"adjR{extra}")
+                    extra += 1
+                    flag = model.new_bool_var(f"adj{extra}")
+                    # 左右が埋まっているときだけ減点（⇔）
+                    if isinstance(left, int):
+                        model.add(left_on == (1 if left >= 1 else 0))
+                    else:
+                        model.add(left_on <= left)
+                        model.add(left <= 8 * left_on)
+                    if isinstance(right, int):
+                        model.add(right_on == (1 if right >= 1 else 0))
+                    else:
+                        model.add(right_on <= right)
+                        model.add(right <= 8 * right_on)
+                    model.add_bool_and([left_on, right_on]).only_enforce_if(flag)
+                    model.add_bool_or([left_on.Not(), right_on.Not(), flag])
+                    terms.append(flag * -_STUDY_ADJACENT_PENALTY)
+            if not reward_preferred:
+                continue
+            for start in range(1, 8):
+                for end in range(start + 1, 9):
+                    gap = end - start - 1
+                    if gap < lo or gap > hi:
+                        continue
+                    middle = range(start + 1, end)
+                    if any(period in held for period in middle):
+                        continue
+                    parts_start = _occupied(start, held, by_period)
+                    parts_end = _occupied(end, held, by_period)
+                    middle_parts = [_occupied(period, held, by_period) for period in middle]
+                    constants = (parts_start, parts_end, *middle_parts)
+                    if all(isinstance(part, int) for part in constants):
+                        if parts_start == 1 and parts_end == 1 and all(part == 0 for part in middle_parts):
+                            terms.append(_STUDY_GAP_BONUS)
+                        continue
+                    extra += 1
+                    flag = model.new_bool_var(f"study{extra}")
+                    model.add(parts_start >= 1).only_enforce_if(flag)
+                    model.add(parts_end >= 1).only_enforce_if(flag)
+                    for part in middle_parts:
+                        model.add(part == 0).only_enforce_if(flag)
+                    terms.append(flag * _STUDY_GAP_BONUS)
+    return terms
+
+
+def _steady_period_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    limits: dict[str, StudentLimits],
+    fixed: list[Placement],
+) -> list:
+    """時間帯一定。指定レンジ内で同じ時限に寄せ、ばらつきを弱く減らす。"""
+    terms = []
+    extra = 0
+    by_student: dict[str, dict[int, list]] = {}
+    for (lesson_id, slot), variable in chosen.items():
+        student = lesson_by_id[lesson_id].student
+        by_student.setdefault(student, {}).setdefault(slot.period, []).append(variable)
+    fixed_by: dict[str, dict[int, int]] = {}
+    for item in fixed:
+        student = item.lesson.student
+        if not student:
+            continue
+        period = item.slot.period
+        fixed_by.setdefault(student, {})
+        fixed_by[student][period] = fixed_by[student].get(period, 0) + 1
+    for name, rule in limits.items():
+        if rule.steady_period_min is None or rule.steady_period_max is None:
+            continue
+        lo = rule.steady_period_min
+        hi = rule.steady_period_max
+        counts = []
+        flags = []
+        for period in range(lo, hi + 1):
+            held = fixed_by.get(name, {}).get(period, 0)
+            variables = by_student.get(name, {}).get(period, [])
+            upper = held + len(variables)
+            if upper <= 0:
+                continue
+            extra += 1
+            count = model.new_int_var(held, upper, f"stc{extra}")
+            if variables:
+                model.add(count == held + sum(variables))
+            else:
+                model.add(count == held)
+            counts.append(count)
+            extra += 1
+            flag = model.new_bool_var(f"stf{extra}")
+            model.add(count >= 1).only_enforce_if(flag)
+            model.add(count == 0).only_enforce_if(flag.Not())
+            flags.append((period, flag))
+        if not counts:
+            continue
+        peak_upper = sum(fixed_by.get(name, {}).values()) + sum(
+            len(variables) for period, variables in by_student.get(name, {}).items() if lo <= period <= hi
+        )
+        extra += 1
+        peak = model.new_int_var(0, max(peak_upper, 1), f"stp{extra}")
+        model.add_max_equality(peak, counts)
+        terms.append(peak * _STEADY_CLUSTER_BONUS)
+        if len(flags) >= 2:
+            periods = [period for period, _flag in flags]
+            extra += 1
+            earliest = model.new_int_var(min(periods), max(periods), f"ste{extra}")
+            extra += 1
+            latest = model.new_int_var(min(periods), max(periods), f"stl{extra}")
+            active = []
+            for period, flag in flags:
+                model.add(earliest <= period).only_enforce_if(flag)
+                model.add(latest >= period).only_enforce_if(flag)
+                active.append(flag)
+            extra += 1
+            used = model.new_bool_var(f"stu{extra}")
+            model.add_max_equality(used, active)
+            extra += 1
+            span = model.new_int_var(0, max(periods) - min(periods), f"sts{extra}")
+            model.add(span == 0).only_enforce_if(used.Not())
+            model.add(span >= latest - earliest).only_enforce_if(used)
+            terms.append(span * -_STEADY_SPAN_PENALTY)
+    return terms
+
+
+def _mode_mix_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    limits: dict[str, StudentLimits],
+    fixed: list[Placement],
+) -> list:
+    """mix: 対面の日とOLの日をそれぞれ使う並びを弱く寄せる。"""
+    terms = []
+    extra = 0
+    for name, rule in limits.items():
+        if rule.mode_preference != "mix":
+            continue
+        by_day: dict[date, dict[str, list]] = {}
+        for (lesson_id, slot), variable in chosen.items():
+            lesson = lesson_by_id[lesson_id]
+            if lesson.student != name:
+                continue
+            key = "face" if lesson.mode == Mode.FACE else "online"
+            by_day.setdefault(slot.day, {}).setdefault(key, []).append(variable)
+        fixed_days: dict[date, set[str]] = {}
+        for item in fixed:
+            if item.lesson.student != name:
+                continue
+            key = "face" if item.lesson.mode == Mode.FACE else "online"
+            fixed_days.setdefault(item.slot.day, set()).add(key)
+        days = set(by_day) | set(fixed_days)
+        if not days:
+            continue
+        for day in days:
+            for key in ("face", "online"):
+                held = key in fixed_days.get(day, ())
+                variables = by_day.get(day, {}).get(key, [])
+                if held:
+                    terms.append(_MIX_DAY_BONUS)
+                    continue
+                if not variables:
+                    continue
+                extra += 1
+                flag = model.new_bool_var(f"mix{extra}")
+                model.add(flag <= sum(variables))
+                terms.append(flag * _MIX_DAY_BONUS)
+    return terms
+
+
 _DEADLINE_BONUS = 14
 _WINDOW_SOFT_BONUS = 10
 _MUST_SOFT_BONUS = 10
+_MODE_PREFER_BONUS = 4
+_STUDY_GAP_BONUS = 6
+_STUDY_ADJACENT_PENALTY = 6
+_SAME_SUBJECT_ADJ_PENALTY = 12
+# 対面とOLの連続（校舎残りのOL）を弱く避ける。空き少ない家庭は減点しない。
+_FACE_ONLINE_ADJ_PENALTY = 10
+_PREFERRED_CONSEC_BONUS = 15
+_MIX_DAY_BONUS = 3
+_STEADY_IN_RANGE_BONUS = 1
+_STEADY_CLUSTER_BONUS = 2
+# 要望科目に1コマも入らないのを避ける。追加1コマ(~100)より科目カバーを優先する。
+_SUBJECT_COVER_BONUS = 5000
+# 前後倒しあり: 通常コマは100、末尾最大3コマは低重み（競合時に譲る）
+_PLACE_BASE = 100
+_SHIFT_SLACK = 3
+_SHIFT_SLACK_WEIGHT = 40
+
+
+def _slot_preference_bonus(
+    lesson: Lesson,
+    slot: Slot,
+    rule: StudentLimits | None,
+    teacher_of: dict[str, Teacher],
+) -> int:
+    """配置ベース点以外の希望加点。"""
+    bonus = 0
+    if (
+        rule is not None
+        and rule.deadline is not None
+        and not rule.deadline_required
+        and slot.day <= rule.deadline
+    ):
+        bonus += _DEADLINE_BONUS
+    if rule is not None:
+        if rule.preferred_weekdays and slot.day.weekday() in rule.preferred_weekdays:
+            bonus += _PREFER_DAY_BONUS
+        if rule.preferred_periods and slot.period in rule.preferred_periods:
+            bonus += _PREFER_PERIOD_BONUS
+        if rule.mode_preference == "face" and lesson.mode == Mode.FACE:
+            bonus += _MODE_PREFER_BONUS
+        elif rule.mode_preference == "online" and lesson.mode == Mode.ONLINE:
+            bonus += _MODE_PREFER_BONUS
+        if (
+            rule.steady_period_min is not None
+            and rule.steady_period_max is not None
+            and rule.steady_period_min <= slot.period <= rule.steady_period_max
+        ):
+            bonus += _STEADY_IN_RANGE_BONUS
+    teacher = teacher_of.get(lesson.teacher)
+    if (
+        teacher is not None
+        and teacher.preferred_periods
+        and slot.period in teacher.preferred_periods
+    ):
+        bonus += _PREFER_PERIOD_BONUS
+    return bonus
+
+
+def _placement_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    rule_of: dict[str, StudentLimits],
+    teacher_of: dict[str, Teacher],
+) -> list:
+    """配置そのものの得点。前後倒しありは配置数のうち最大3コマを低重みにする。
+
+    特定の教科・コマを「末尾」に固定しない（どの3コマが余ってもよい）。
+    科目ゼロ回避は _subject_cover_soft_terms 側。
+    """
+    terms = []
+    shift_vars: dict[str, list] = {}
+    shift_lesson_count: dict[str, set[str]] = {}
+    for (lesson_id, slot), variable in chosen.items():
+        lesson = lesson_by_id[lesson_id]
+        rule = rule_of.get(lesson.student)
+        bonus = _slot_preference_bonus(lesson, slot, rule, teacher_of)
+        if rule is not None and rule.allow_shift:
+            shift_vars.setdefault(lesson.student, []).append(variable)
+            shift_lesson_count.setdefault(lesson.student, set()).add(lesson_id)
+            if bonus:
+                terms.append(variable * bonus)
+        else:
+            terms.append(variable * (_PLACE_BASE + bonus))
+    extra = 0
+    for student, variables in shift_vars.items():
+        n = len(shift_lesson_count.get(student, ()))
+        full_cap = max(0, n - _SHIFT_SLACK)
+        placed = sum(variables)
+        if full_cap <= 0:
+            # 希望が3コマ以下ならすべて低重み
+            terms.append(placed * _SHIFT_SLACK_WEIGHT)
+            continue
+        full = model.new_int_var(0, full_cap, f"shiftfull{extra}")
+        extra += 1
+        model.add(full <= placed)
+        # full 本は _PLACE_BASE、それ以上は _SHIFT_SLACK_WEIGHT
+        # = full * (_PLACE_BASE - _SHIFT_SLACK_WEIGHT) + placed * _SHIFT_SLACK_WEIGHT
+        terms.append(full * (_PLACE_BASE - _SHIFT_SLACK_WEIGHT))
+        terms.append(placed * _SHIFT_SLACK_WEIGHT)
+    return terms
+
+
+def _subject_cover_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    fixed: list[Placement],
+) -> list:
+    """生徒×科目で、少なくとも1コマ入ることを強く優先する。"""
+    already = {
+        (item.lesson.student, item.lesson.subject)
+        for item in fixed
+        if item.lesson.student and item.lesson.subject and not item.lesson.group
+    }
+    by_subject: dict[tuple[str, str], list[cp_model.IntVar]] = {}
+    for (lesson_id, _slot), variable in chosen.items():
+        lesson = lesson_by_id[lesson_id]
+        if lesson.group or not lesson.student or not lesson.subject:
+            continue
+        by_subject.setdefault((lesson.student, lesson.subject), []).append(variable)
+    terms = []
+    extra = 0
+    for key, variables in by_subject.items():
+        if key in already:
+            continue
+        covered = model.new_bool_var(f"subjcover{extra}")
+        extra += 1
+        total = sum(variables)
+        model.add(total >= 1).only_enforce_if(covered)
+        model.add(total == 0).only_enforce_if(covered.Not())
+        terms.append(covered * _SUBJECT_COVER_BONUS)
+    return terms
+
+
+def _same_subject_adjacent_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    fixed: list[Placement],
+) -> list:
+    """同じ科目が隣の時限に並ぶ並びを弱く減点し、違う科目のペアを優先する。"""
+    terms = []
+    extra = 0
+    by: dict[tuple[str, date, int, str], list] = {}
+    for (lesson_id, slot), variable in chosen.items():
+        lesson = lesson_by_id[lesson_id]
+        if not lesson.student or lesson.group:
+            continue
+        by.setdefault((lesson.student, slot.day, slot.period, lesson.subject), []).append(variable)
+    held: dict[tuple[str, date, int, str], int] = {}
+    for item in fixed:
+        lesson = item.lesson
+        if not lesson.student or lesson.group:
+            continue
+        key = (lesson.student, item.slot.day, item.slot.period, lesson.subject)
+        held[key] = held.get(key, 0) + 1
+    students_days: set[tuple[str, date]] = set()
+    subjects_at: dict[tuple[str, date], set[str]] = {}
+    for student, day, _period, subject in (*by, *held):
+        students_days.add((student, day))
+        subjects_at.setdefault((student, day), set()).add(subject)
+    for student, day in students_days:
+        for subject in subjects_at.get((student, day), ()):
+            for period in range(1, 8):
+                left_key = (student, day, period, subject)
+                right_key = (student, day, period + 1, subject)
+                left_held = held.get(left_key, 0)
+                right_held = held.get(right_key, 0)
+                left_vars = by.get(left_key, [])
+                right_vars = by.get(right_key, [])
+                if left_held + len(left_vars) <= 0 or right_held + len(right_vars) <= 0:
+                    continue
+                left = left_held + (sum(left_vars) if left_vars else 0)
+                right = right_held + (sum(right_vars) if right_vars else 0)
+                if not left_vars and not right_vars:
+                    if left_held >= 1 and right_held >= 1:
+                        terms.append(-_SAME_SUBJECT_ADJ_PENALTY)
+                    continue
+                extra += 1
+                left_on = model.new_bool_var(f"ssL{extra}")
+                extra += 1
+                right_on = model.new_bool_var(f"ssR{extra}")
+                extra += 1
+                flag = model.new_bool_var(f"ss{extra}")
+                if left_vars:
+                    model.add(left_on <= left)
+                    model.add(left <= (left_held + len(left_vars)) * left_on)
+                else:
+                    model.add(left_on == (1 if left_held >= 1 else 0))
+                if right_vars:
+                    model.add(right_on <= right)
+                    model.add(right <= (right_held + len(right_vars)) * right_on)
+                else:
+                    model.add(right_on == (1 if right_held >= 1 else 0))
+                model.add_bool_and([left_on, right_on]).only_enforce_if(flag)
+                model.add_bool_or([left_on.Not(), right_on.Not(), flag])
+                terms.append(flag * -_SAME_SUBJECT_ADJ_PENALTY)
+    return terms
+
+
+def _face_online_adjacent_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    fixed: list[Placement],
+    spread: dict[str, SpreadProfile],
+) -> list:
+    """対面とオンラインが隣り合う並びを弱く減点する。
+
+    校舎でのOL受講（対面の直前／直後のOL）を基本は避ける。
+    希望が多く空枠が少ない（非 scatter）家庭は減点しない。
+    """
+    terms = []
+    extra = 0
+    by: dict[tuple[str, date, int, Mode], list] = {}
+    for (lesson_id, slot), variable in chosen.items():
+        lesson = lesson_by_id[lesson_id]
+        if not lesson.student or lesson.group:
+            continue
+        by.setdefault((lesson.student, slot.day, slot.period, lesson.mode), []).append(
+            variable
+        )
+    held: dict[tuple[str, date, int, Mode], int] = {}
+    for item in fixed:
+        lesson = item.lesson
+        if not lesson.student or lesson.group:
+            continue
+        key = (lesson.student, item.slot.day, item.slot.period, lesson.mode)
+        held[key] = held.get(key, 0) + 1
+    students_days: set[tuple[str, date]] = set()
+    for student, day, _period, _mode in (*by, *held):
+        profile = spread.get(student)
+        # 空きが少ない／固める家庭はやむなし
+        if profile is not None and not profile.scatter:
+            continue
+        students_days.add((student, day))
+    for student, day in students_days:
+        for period in range(1, 8):
+            for left_mode, right_mode in (
+                (Mode.FACE, Mode.ONLINE),
+                (Mode.ONLINE, Mode.FACE),
+            ):
+                left_key = (student, day, period, left_mode)
+                right_key = (student, day, period + 1, right_mode)
+                left_held = held.get(left_key, 0)
+                right_held = held.get(right_key, 0)
+                left_vars = by.get(left_key, [])
+                right_vars = by.get(right_key, [])
+                if left_held + len(left_vars) <= 0 or right_held + len(right_vars) <= 0:
+                    continue
+                left = left_held + (sum(left_vars) if left_vars else 0)
+                right = right_held + (sum(right_vars) if right_vars else 0)
+                if not left_vars and not right_vars:
+                    if left_held >= 1 and right_held >= 1:
+                        terms.append(-_FACE_ONLINE_ADJ_PENALTY)
+                    continue
+                extra += 1
+                left_on = model.new_bool_var(f"foL{extra}")
+                extra += 1
+                right_on = model.new_bool_var(f"foR{extra}")
+                extra += 1
+                flag = model.new_bool_var(f"fo{extra}")
+                if left_vars:
+                    model.add(left_on <= left)
+                    model.add(left <= (left_held + len(left_vars)) * left_on)
+                else:
+                    model.add(left_on == (1 if left_held >= 1 else 0))
+                if right_vars:
+                    model.add(right_on <= right)
+                    model.add(right <= (right_held + len(right_vars)) * right_on)
+                else:
+                    model.add(right_on == (1 if right_held >= 1 else 0))
+                model.add_bool_and([left_on, right_on]).only_enforce_if(flag)
+                model.add_bool_or([left_on.Not(), right_on.Not(), flag])
+                terms.append(flag * -_FACE_ONLINE_ADJ_PENALTY)
+    return terms
+
+
+def _preferred_consecutive_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    rule_of: dict[str, StudentLimits],
+    fixed: list[Placement],
+) -> list:
+    """連続希望科目: 指定科目どうしが隣に並ぶ並びを弱く加点する。校舎指定があればその校舎のみ。"""
+    terms = []
+    extra = 0
+    by: dict[tuple[str, date, int, str, str], list] = {}
+    for (lesson_id, slot), variable in chosen.items():
+        lesson = lesson_by_id[lesson_id]
+        if not lesson.student or lesson.group or not lesson.campus:
+            continue
+        by.setdefault(
+            (lesson.student, slot.day, slot.period, lesson.subject, lesson.campus), []
+        ).append(variable)
+    held: dict[tuple[str, date, int, str, str], int] = {}
+    for item in fixed:
+        lesson = item.lesson
+        if not lesson.student or lesson.group or not lesson.campus:
+            continue
+        key = (lesson.student, item.slot.day, item.slot.period, lesson.subject, lesson.campus)
+        held[key] = held.get(key, 0) + 1
+    days_by_student: dict[str, set[date]] = {}
+    campuses_by_student: dict[str, set[str]] = {}
+    for student, day, _period, _subject, campus in (*by, *held):
+        days_by_student.setdefault(student, set()).add(day)
+        campuses_by_student.setdefault(student, set()).add(campus)
+    for student, rule in rule_of.items():
+        for group in rule.preferred_consecutive:
+            if len(group.subjects) < 2:
+                continue
+            campuses = (group.campus,) if group.campus else tuple(sorted(campuses_by_student.get(student, ())))
+            for campus in campuses:
+                if not campus:
+                    continue
+                for day in days_by_student.get(student, ()):
+                    for period in range(1, 8):
+                        for left_subject in group.subjects:
+                            for right_subject in group.subjects:
+                                if left_subject == right_subject:
+                                    continue
+                                left_key = (student, day, period, left_subject, campus)
+                                right_key = (
+                                    student,
+                                    day,
+                                    period + 1,
+                                    right_subject,
+                                    campus,
+                                )
+                                left_held = held.get(left_key, 0)
+                                right_held = held.get(right_key, 0)
+                                left_vars = by.get(left_key, [])
+                                right_vars = by.get(right_key, [])
+                                if left_held + len(left_vars) <= 0 or right_held + len(right_vars) <= 0:
+                                    continue
+                                left = left_held + (sum(left_vars) if left_vars else 0)
+                                right = right_held + (sum(right_vars) if right_vars else 0)
+                                if not left_vars and not right_vars:
+                                    if left_held >= 1 and right_held >= 1:
+                                        terms.append(_PREFERRED_CONSEC_BONUS)
+                                    continue
+                                extra += 1
+                                left_on = model.new_bool_var(f"pcL{extra}")
+                                extra += 1
+                                right_on = model.new_bool_var(f"pcR{extra}")
+                                extra += 1
+                                flag = model.new_bool_var(f"pc{extra}")
+                                if left_vars:
+                                    model.add(left_on <= left)
+                                    model.add(left <= (left_held + len(left_vars)) * left_on)
+                                else:
+                                    model.add(left_on == (1 if left_held >= 1 else 0))
+                                if right_vars:
+                                    model.add(right_on <= right)
+                                    model.add(right <= (right_held + len(right_vars)) * right_on)
+                                else:
+                                    model.add(right_on == (1 if right_held >= 1 else 0))
+                                model.add_bool_and([left_on, right_on]).only_enforce_if(flag)
+                                model.add_bool_or([left_on.Not(), right_on.Not(), flag])
+                                terms.append(flag * _PREFERRED_CONSEC_BONUS)
+    return terms
+
+
+_STEADY_SPAN_PENALTY = 1
 _WEEK_PENALTY = 6
 _STACK_PENALTY = 40
 _NEW_DAY_PENALTY = 2
@@ -873,32 +1563,35 @@ def _caps_ok(
         return True
     before_periods = {period for _lesson, period in before}
     after_periods = {period for _lesson, period in after}
-    if rule.max_per_day is not None and len(after_periods) > rule.max_per_day and len(after_periods) > len(before_periods):
+    day_cap = rule.max_per_day if rule.max_per_day is not None else ABSOLUTE_MAX_PER_DAY
+    if len(after_periods) > day_cap and len(after_periods) > len(before_periods):
         return False
     if rule.max_consecutive is not None:
         new_run = _longest_run(after_periods)
         old_run = _longest_run(before_periods)
         if new_run > rule.max_consecutive and new_run > old_run:
             return False
-    new_gap = _widest_gap(after_periods)
-    old_gap = _widest_gap(before_periods)
-    return new_gap <= rule.max_gap or new_gap <= old_gap
+    if _gaps_within_limits(after, rule.max_gap):
+        return True
+    if not _gaps_within_limits(before, rule.max_gap):
+        # もともと破っている日は、これ以上広げない
+        return _widest_gap(after_periods) <= _widest_gap(before_periods)
+    return False
 
 
 def _desk_move_ok(current: list[Placement], index: int, slot: Slot, desks: dict[str, int]) -> bool:
     if not desks:
         return True
-    lesson = current[index].lesson
-    if lesson.mode != Mode.ONLINE or lesson.campus not in desks:
-        return True
-    names = {lesson.teacher}
-    for other_index, item in enumerate(current):
-        if other_index == index:
+    proposed = list(current)
+    proposed[index] = Placement(current[index].lesson, slot)
+    # 移動先とその前後（対面連続の生徒卓が動く）を見る
+    periods = {slot.period, slot.period - 1, slot.period + 1, current[index].slot.period}
+    for period in periods:
+        if period < 1 or period > 8:
             continue
-        other = item.lesson
-        if other.mode == Mode.ONLINE and other.campus == lesson.campus and item.slot == slot:
-            names.add(other.teacher)
-    return len(names) <= desks[lesson.campus]
+        if not ol_desk_ok_for_placements(proposed, desks, day=slot.day, period=period):
+            return False
+    return True
 
 
 def _teacher_slot_free(
@@ -986,18 +1679,23 @@ def _desk_swap_ok(
 ) -> bool:
     if not desks:
         return True
-    moved = {first: new_left, second: new_right}
-    touched = {current[first].slot, current[second].slot, new_left, new_right}
-    held: dict[tuple[str, Slot], set[str]] = {}
-    for index, item in enumerate(current):
-        lesson = item.lesson
-        if lesson.mode != Mode.ONLINE or lesson.campus not in desks:
-            continue
-        slot = moved.get(index, item.slot)
-        if slot not in touched:
-            continue
-        held.setdefault((lesson.campus, slot), set()).add(lesson.teacher)
-    return all(len(names) <= desks[campus] for (campus, _slot), names in held.items())
+    proposed = list(current)
+    proposed[first] = Placement(current[first].lesson, new_left)
+    proposed[second] = Placement(current[second].lesson, new_right)
+    days = {new_left.day, new_right.day, current[first].slot.day, current[second].slot.day}
+    periods = {
+        new_left.period,
+        new_right.period,
+        current[first].slot.period,
+        current[second].slot.period,
+    }
+    for day in days:
+        for period in periods:
+            if period < 1 or period > 8:
+                continue
+            if not ol_desk_ok_for_placements(proposed, desks, day=day, period=period):
+                return False
+    return True
 
 
 def _apply_ng_rules(
@@ -1007,9 +1705,22 @@ def _apply_ng_rules(
     fixed: list[Placement],
     rules: NgRules,
     teachers: dict[str, Teacher],
+    students: dict[str, Student] | None = None,
 ) -> None:
-    """対面の顔合わせNGと、二人きり対面NG（同時限の他対面／在籍社員）。"""
-    if not rules.alone_pairs and not rules.meet_pairs:
+    """対面の顔合わせNGと、二人きり対面NG／性別付き添い（同時限の他対面／在籍社員）。"""
+    student_of = students or {}
+    has_gender_alone = any(
+        requires_chaperone(
+            rules,
+            lesson.teacher,
+            lesson.student,
+            teachers=teachers,
+            students=student_of,
+        )
+        for lesson in lesson_by_id.values()
+        if lesson.mode == Mode.FACE
+    )
+    if not rules.alone_pairs and not rules.meet_pairs and not has_gender_alone:
         return
     employees = employee_names(teachers)
     face_vars: dict[tuple[str, str, Slot], list] = {}
@@ -1019,7 +1730,13 @@ def _apply_ng_rules(
         if lesson.mode != Mode.FACE:
             continue
         face_vars.setdefault((lesson.campus, lesson.teacher, slot), []).append(variable)
-        if is_alone_pair(rules, lesson.teacher, lesson.student):
+        if requires_chaperone(
+            rules,
+            lesson.teacher,
+            lesson.student,
+            teachers=teachers,
+            students=student_of,
+        ):
             alone_vars.setdefault((lesson.campus, lesson.teacher, slot), []).append(variable)
     fixed_face: dict[tuple[str, str, Slot], set[str]] = {}
     fixed_employee_periods: dict[tuple[str, str, date], set[int]] = {}
@@ -1208,22 +1925,140 @@ def _apply_online_desks(
     fixed: list[Placement],
     desks: dict[str, int],
 ) -> None:
-    """同じ校舎・同じ時限のオンラインは、概要の最大OL卓数まで。"""
+    """同じ校舎・同じ時限のOL卓上限。
+
+    オンライン講師1人につき1卓。加えて、対面と連続して校舎でOLを受ける生徒も1卓使う。
+    """
     if not desks:
         return
-    held: dict[tuple[str, Slot], set[str]] = {}
-    for item in fixed:
-        if item.lesson.mode != Mode.ONLINE or item.lesson.campus not in desks:
-            continue
-        held.setdefault((item.lesson.campus, item.slot), set()).add(item.lesson.teacher)
-    grouped: dict[tuple[str, Slot], list] = {}
+    fixed_rows = placements_as_rows(fixed)
+    # 講師卓: オンライン授業（校舎付き）
+    teacher_vars: dict[tuple[str, Slot], list] = {}
     for (lesson_id, slot), variable in chosen.items():
         lesson = lesson_by_id[lesson_id]
         if lesson.mode != Mode.ONLINE or lesson.campus not in desks:
             continue
-        grouped.setdefault((lesson.campus, slot), []).append(variable)
-    for key, variables in grouped.items():
-        _forbid_or_limit(model, variables, len(held.get(key, ())), desks[key[0]])
+        teacher_vars.setdefault((lesson.campus, slot), []).append(variable)
+    # 生徒卓: その時限にOLがあり、前後の対面がその校舎
+    online_by_student_slot: dict[tuple[str, Slot], list] = {}
+    face_by_student_slot: dict[tuple[str, Slot, str], list] = {}
+    for (lesson_id, slot), variable in chosen.items():
+        lesson = lesson_by_id[lesson_id]
+        if not lesson.student:
+            continue
+        if lesson.mode == Mode.ONLINE:
+            online_by_student_slot.setdefault((lesson.student, slot), []).append(variable)
+        elif lesson.mode == Mode.FACE and lesson.campus in desks:
+            face_by_student_slot.setdefault(
+                (lesson.student, slot, lesson.campus), []
+            ).append(variable)
+
+    slots = {
+        slot for (_campus, slot) in teacher_vars
+    } | {
+        item.slot
+        for item in fixed
+        if item.lesson.mode == Mode.ONLINE and item.lesson.campus in desks
+    } | {
+        slot for (_student, slot) in online_by_student_slot
+    } | {
+        # 対面の隣にOLが来るケース用（固定OLは上で拾う）
+        Slot(slot.day, neighbor)
+        for (_student, slot, _campus) in face_by_student_slot
+        for neighbor in (slot.period - 1, slot.period + 1)
+        if 1 <= neighbor <= 8
+    }
+    campuses = set(desks)
+    extra = 0
+    from koma.desks import ol_desk_parts
+
+    for campus in campuses:
+        limit = desks[campus]
+        for slot in slots:
+            fixed_teachers, fixed_students = ol_desk_parts(
+                fixed_rows, day=slot.day, period=slot.period
+            )
+            already = len(fixed_teachers.get(campus, ())) + len(fixed_students.get(campus, ()))
+            terms = list(teacher_vars.get((campus, slot), ()))
+
+            def _face_vars_for(student_name: str, at=slot, camp=campus) -> list:
+                found = []
+                for neighbor in (at.period - 1, at.period + 1):
+                    if neighbor < 1 or neighbor > 8:
+                        continue
+                    found.extend(
+                        face_by_student_slot.get(
+                            (student_name, Slot(at.day, neighbor), camp), ()
+                        )
+                    )
+                return found
+
+            def _fixed_face_adj(student_name: str, at=slot, camp=campus) -> bool:
+                return any(
+                    item.lesson.student == student_name
+                    and item.lesson.mode == Mode.FACE
+                    and item.lesson.campus == camp
+                    and item.slot.day == at.day
+                    and abs(item.slot.period - at.period) == 1
+                    for item in fixed
+                )
+
+            # 生徒ごとの「この校舎でOL卓を使う」ブール
+            seen_students: set[str] = set()
+            for (student, online_slot), online_vars in online_by_student_slot.items():
+                if online_slot != slot or student in seen_students:
+                    continue
+                seen_students.add(student)
+                face_vars = _face_vars_for(student)
+                fixed_face_adj = _fixed_face_adj(student)
+                if not face_vars and not fixed_face_adj:
+                    continue
+                if student in fixed_students.get(campus, ()):
+                    # 固定側で already に入っている（可変OLを重ねない）
+                    continue
+                extra += 1
+                desk_used = model.new_bool_var(f"desk{extra}")
+                extra += 1
+                has_online = model.new_bool_var(f"desk{extra}")
+                model.add(sum(online_vars) >= 1).only_enforce_if(has_online)
+                model.add(sum(online_vars) == 0).only_enforce_if(has_online.Not())
+                if fixed_face_adj:
+                    model.add(desk_used == has_online)
+                else:
+                    extra += 1
+                    has_face = model.new_bool_var(f"desk{extra}")
+                    model.add(sum(face_vars) >= 1).only_enforce_if(has_face)
+                    model.add(sum(face_vars) == 0).only_enforce_if(has_face.Not())
+                    model.add_bool_and([has_online, has_face]).only_enforce_if(desk_used)
+                    model.add_bool_or([has_online.Not(), has_face.Not()]).only_enforce_if(
+                        desk_used.Not()
+                    )
+                terms.append(desk_used)
+            # 固定OL（集団など）+ 可変の隣接対面
+            for item in fixed:
+                student = item.lesson.student
+                if (
+                    not student
+                    or student in seen_students
+                    or item.lesson.mode != Mode.ONLINE
+                    or item.slot != slot
+                ):
+                    continue
+                if student in fixed_students.get(campus, ()):
+                    continue
+                face_vars = _face_vars_for(student)
+                if not face_vars:
+                    continue
+                seen_students.add(student)
+                extra += 1
+                desk_used = model.new_bool_var(f"desk{extra}")
+                extra += 1
+                has_face = model.new_bool_var(f"desk{extra}")
+                model.add(sum(face_vars) >= 1).only_enforce_if(has_face)
+                model.add(sum(face_vars) == 0).only_enforce_if(has_face.Not())
+                model.add(desk_used == has_face)
+                terms.append(desk_used)
+            _forbid_or_limit(model, terms, already, limit)
 
 
 def _enforce_scatter(
@@ -1282,6 +2117,7 @@ def solve(
     spread: dict[str, SpreadProfile] | None = None,
     online_desks: dict[str, int] | None = None,
     teachers: dict[str, Teacher] | None = None,
+    students: dict[str, Student] | None = None,
     ng: NgRules | None = None,
     relax: bool = False,
     gap_free_holes: int = 1,
@@ -1322,47 +2158,54 @@ def solve(
             model.add(sum(group) <= 1)
 
     teacher_of = teachers or {}
+    student_of = students or {}
     ng_rules = ng or NgRules()
     _apply_student_limits(model, chosen, lesson_by_id, rule_of, fixed_list, relax=relax)
     _apply_must_placements(model, chosen, lesson_by_id, rule_of, fixed_list)
     _apply_teacher_between_gaps(model, chosen, lesson_by_id, teacher_of, fixed_list)
-    _apply_ng_rules(model, chosen, lesson_by_id, fixed_list, ng_rules, teacher_of)
+    _apply_ng_rules(
+        model, chosen, lesson_by_id, fixed_list, ng_rules, teacher_of, student_of
+    )
     _apply_online_desks(model, chosen, lesson_by_id, fixed_list, online_desks or {})
     if not relax:
         _enforce_scatter(model, chosen, lesson_by_id, spread or {}, fixed_list)
 
     if chosen:
         objective = []
-        for (lesson_id, slot), variable in chosen.items():
-            weight = 100
-            lesson = lesson_by_id[lesson_id]
-            rule = rule_of.get(lesson.student)
-            if (
-                rule is not None
-                and rule.deadline is not None
-                and not rule.deadline_required
-                and slot.day <= rule.deadline
-            ):
-                weight += _DEADLINE_BONUS
-            if rule is not None:
-                if rule.preferred_weekdays and slot.day.weekday() in rule.preferred_weekdays:
-                    weight += _PREFER_DAY_BONUS
-                if rule.preferred_periods and slot.period in rule.preferred_periods:
-                    weight += _PREFER_PERIOD_BONUS
-            teacher = teacher_of.get(lesson.teacher)
-            if (
-                teacher is not None
-                and teacher.preferred_periods
-                and slot.period in teacher.preferred_periods
-            ):
-                weight += _PREFER_PERIOD_BONUS
-            objective.append(variable * weight)
+        objective.extend(
+            _placement_soft_terms(model, chosen, lesson_by_id, rule_of, teacher_of)
+        )
         objective.extend(_apply_spread(model, chosen, lesson_by_id, spread or {}, fixed_list))
+        objective.extend(
+            _subject_cover_soft_terms(model, chosen, lesson_by_id, fixed_list)
+        )
         objective.extend(
             _window_soft_terms(model, chosen, lesson_by_id, rule_of, fixed_list)
         )
         objective.extend(
             _must_soft_terms(model, chosen, lesson_by_id, rule_of, fixed_list)
+        )
+        objective.extend(
+            _study_gap_soft_terms(model, chosen, lesson_by_id, rule_of, fixed_list)
+        )
+        objective.extend(
+            _mode_mix_soft_terms(model, chosen, lesson_by_id, rule_of, fixed_list)
+        )
+        objective.extend(
+            _steady_period_soft_terms(model, chosen, lesson_by_id, rule_of, fixed_list)
+        )
+        objective.extend(
+            _same_subject_adjacent_soft_terms(model, chosen, lesson_by_id, fixed_list)
+        )
+        objective.extend(
+            _face_online_adjacent_soft_terms(
+                model, chosen, lesson_by_id, fixed_list, spread or {}
+            )
+        )
+        objective.extend(
+            _preferred_consecutive_soft_terms(
+                model, chosen, lesson_by_id, rule_of, fixed_list
+            )
         )
         objective.extend(
             _apply_teacher_gaps(
@@ -1411,6 +2254,7 @@ def solve(
                 spread=spread,
                 online_desks=online_desks,
                 teachers=teachers,
+                students=students,
                 ng=ng,
                 relax=True,
                 gap_free_holes=gap_free_holes,
@@ -1463,10 +2307,13 @@ def _day_shape_ok(
     if new_run > old_run and (cap is None or new_run > cap):
         return False
     if rule is not None:
-        old_gap = _widest_gap({period for _lesson, period in old})
-        new_gap = _widest_gap({period for _lesson, period in new})
-        if new_gap > rule.max_gap and new_gap > old_gap:
-            return False
+        if not _gaps_within_limits(new, rule.max_gap):
+            if _gaps_within_limits(old, rule.max_gap):
+                return False
+            old_gap = _widest_gap({period for _lesson, period in old})
+            new_gap = _widest_gap({period for _lesson, period in new})
+            if new_gap > old_gap:
+                return False
     subjects = {lesson.subject for lesson, _period in old} | {lesson.subject for lesson, _period in new}
     for subject in subjects:
         if not subject:
@@ -1519,8 +2366,8 @@ def _close_once(
         rule = rules.get(student)
         if rule is None:
             continue
-        periods = {current[index].slot.period for index in indexes}
-        if _widest_gap(periods) <= rule.max_gap:
+        day_items = [(current[index].lesson, current[index].slot.period) for index in indexes]
+        if _gaps_within_limits(day_items, rule.max_gap):
             continue
         for index in indexes:
             if current[index].lesson.group:
@@ -2255,22 +3102,17 @@ def _desks_allow(
 ) -> bool:
     if not desks:
         return True
+    next_rows = list(current)
     for index, slot in proposed.items():
-        lesson = current[index].lesson
-        if lesson.mode != Mode.ONLINE or lesson.campus not in desks:
-            continue
-        names = set(desk_at.get((lesson.campus, slot), ()))
-        for other_index, destination in proposed.items():
-            other = current[other_index].lesson
-            if (
-                other.mode == Mode.ONLINE
-                and other.campus == lesson.campus
-                and current[other_index].slot == slot
-            ):
-                names.discard(other.teacher)
-        names.add(lesson.teacher)
-        if len(names) > desks[lesson.campus]:
-            return False
+        next_rows[index] = Placement(current[index].lesson, slot)
+    days = {slot.day for slot in proposed.values()} | {current[i].slot.day for i in proposed}
+    periods = {slot.period for slot in proposed.values()} | {current[i].slot.period for i in proposed}
+    for day in days:
+        for period in periods:
+            if period < 1 or period > 8:
+                continue
+            if not ol_desk_ok_for_placements(next_rows, desks, day=day, period=period):
+                return False
     return True
 
 

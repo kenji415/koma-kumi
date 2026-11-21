@@ -10,7 +10,14 @@ from koma.adjust import apply_add, apply_change, apply_delete, apply_move, apply
 from koma.google_sheet import credentials_path, pull_survey_xlsx
 from koma.load_survey import load_survey
 from koma.plans import calendar_url, list_plans, save_plan_as, timetable_for_plan
-from koma.student_attrs import attrs_payload, save_student_attrs, survey_path, teacher_may_edit_attrs
+from koma.ng_pairs import NgRules
+from koma.student_attrs import (
+    apply_saved_attrs_to_survey,
+    attrs_payload,
+    save_student_attrs,
+    survey_path,
+    teacher_may_edit_attrs,
+)
 
 root = Path("out").resolve()
 survey_file = survey_path()
@@ -62,14 +69,23 @@ class Handler(SimpleHTTPRequestHandler):
                         payload["reason"] = reason
                     else:
                         try:
+                            raw_attrs = spec.get("attrs") or {}
                             result = save_student_attrs(
                                 survey_file,
                                 spec.get("student") or "",
-                                spec.get("attrs") or {},
+                                raw_attrs,
                                 complete=bool(spec.get("complete")),
                             )
-                            reload_survey()
+                            apply_saved_attrs_to_survey(
+                                survey,
+                                spec.get("student") or "",
+                                raw_attrs,
+                                result.get("values") or {},
+                                result.get("aloneTeachers") or [],
+                            )
                             payload["studentAttrs"] = attrs_payload(survey)
+                            if getattr(survey, "ng", None) is not None:
+                                payload["ng"] = survey.ng.to_payload()
                             payload["google"] = result.get("google") or ""
                         except ValueError as error:
                             payload["reason"] = str(error)

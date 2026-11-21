@@ -121,20 +121,19 @@ def main() -> int:
         noms = survey_noms.get(student.name) or {}
         for subject, raw_teacher in noms.items():
             usual = parsed.get(subject) or []
-            hit = outside_nominations(
+            hits = outside_nominations(
                 student_name=student.name,
                 subject=subject,
                 survey_teacher_raw=raw_teacher,
                 usual=usual,
                 teachers=survey.teachers,
             )
-            if hit is None:
-                continue
-            usual_text = "、".join(hit.usual_teachers) if hit.usual_teachers else "（なし）"
-            outside_rows.append(
-                f"{hit.student} / {hit.subject}: アンケート「{hit.survey_teacher}」"
-                f" ← 現状の担当は {usual_text}"
-            )
+            for hit in hits:
+                usual_text = "、".join(hit.usual_teachers) if hit.usual_teachers else "（なし）"
+                outside_rows.append(
+                    f"{hit.student} / {hit.subject}: アンケート「{hit.survey_teacher}」"
+                    f" ← 現状の担当は {usual_text}"
+                )
 
     say("")
     say(

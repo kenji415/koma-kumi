@@ -3,8 +3,14 @@ from datetime import date
 
 from openpyxl import Workbook
 
-from koma.calendar_html import render_calendar, request_lines, write_calendar
-from koma.model import Contract, FaceStatus, Mode, Student
+from koma.calendar_html import (
+    compact_group_titles,
+    render_calendar,
+    request_lines,
+    student_group_requests,
+    write_calendar,
+)
+from koma.model import Contract, FaceStatus, GroupSession, Mode, Slot, Student
 
 
 def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
@@ -32,37 +38,62 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
         [],
         {"students": {"生徒A": ["2026-07-21|1"]}, "teachers": {"宮下 善紀": ["2026-07-22|3"]}},
     )
-    assert "夏期講習カレンダー" in page
+    assert "講習カレンダー" in page
     assert "前の週" not in page
     assert "repeat(8, minmax(0, 1fr))" in page
-    assert "✕・出勤不可" in page
+    assert "edit-locks" in page
     assert "2026-07-21|1" in page
     assert "2026-07-22|3" in page
     assert ".cell.closed" in page
+    assert "add-blocked" in page
     assert 'id="request"' in page
     assert "設定済み" in page
     assert "placedLines" in page
     assert "requestStudent" in page
     assert "count-short" in page
     assert "count-over" in page
+    assert "teacherCountLabel" in page
+    assert "teacherRequestCount" in page
+    assert "teacherMaxCount" in page
+    assert "teacherGroupCount" in page
+    assert "teacherPlacedCount" in page
+    assert "EMPLOYEE_HOLIDAY_COUNT" in page
+    assert "GROUP_REQUESTS" in page
+    assert "employeeHolidayCount" in page
+    assert "compareTeacherList" in page
+    assert "sortTeacherNames" in page
+    assert "resolveTeacherName" in page
+    assert "teacherRoleRank" in page
+    assert "sharesCampusWith" in page
+    assert "ログイン本人は一覧へ出して先頭にする" in page
     assert 'id="print"' in page
     assert "size: A4 landscape" in page
     assert ".card.sansu" in page
     assert ".card.kokugo" in page
     assert ".card.group.sansu" in page
     assert "isGroupLesson" in page
+    assert "groupShortLabel" in page
     assert "collapseCellItems" in page
     assert ".ol {" in page
     assert "showStudent" in page
     assert "showTeacher" in page
     assert "moveProblem" in page
+    assert "deskProblem" in page
+    assert "olDeskCounts" in page
     assert "draggable" in page
+    assert "compactName" in page
+    assert "lastTeacher" in page
+    assert "keepEditAfterViewChange" in page
     assert 'id="edit-toggle"' in page
     assert 'id="lock-lesson"' in page
     assert 'id="lock-subject"' in page
     assert 'id="lock-all"' in page
     assert 'id="login-gate"' in page
     assert "canEdit" in page
+    assert "canViewAll" in page
+    assert "canSaveAttrs" in page
+    assert "sessionFromAccount" in page
+    assert "スタッフ（属性のみ）" in page
     assert "lessonLocked" in page
     assert "lessonLockKey" in page
     assert "subjectLockKey" in page
@@ -70,6 +101,10 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "commitSwap" in page
     assert "can-move" in page
     assert "can-swap" in page
+    assert "can-fill" in page
+    assert "slot-pick" in page
+    assert "canFillSlot" in page
+    assert "空きコマを選んでいます" in page
     assert "openOwnTimetable" in page
     assert "assignedStudents" in page
     assert "isViewerOnly" in page
@@ -81,24 +116,140 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "/change" in page
     assert 'id="save-as"' in page
     assert "/save-as" in page
-    assert "移動するときは編集を押してください" in page
+    assert 'id="move-note"' in page
     assert "設定済み" in page
     assert "count-short" in page
+    assert "short-lessons" in page
+    assert "studentHasShortLessons" in page
+    assert "studentShortCount" in page
+    assert "short-count" in page
     assert 'id="add-panel"' in page
     assert 'id="edit-add"' in page
+    assert 'id="edit-copy"' in page
+    assert "commitCopy" in page
+    assert "confirmReplaceMove" in page
+    assert "confirmReplaceAdd" in page
+    assert "offerDisplaceOrReplace" in page
+    assert "can-displace" in page
+    assert "commitDisplace" in page
+    assert "削除して移動しますか？" in page
+    assert "削除して新規追加しますか？" in page
+    assert "を削除しますか？" in page
+    assert "can-delete" in page
+    assert "canDeleteTarget" in page
     assert "addDraftLesson" in page
+    assert "isStudentScheduleOpen" in page
+    assert "student-open" in page
+    assert "allStudentNames" in page
+    assert "person-campuses" in page
+    assert "syncPersonNav" in page
+    assert "申し込み校舎" in page
+    assert "assignedTeachers" in page
+    assert "teacherMeta" in page
+    assert "visibleStudents" in page
+    assert "visibleTeachers" in page
+    assert "campusColleagueTeachers" in page
+    assert "勤務校舎" in page
+    assert "outsideTeacherStudents" in page
+    assert "outsideNominations" in page
+    assert "outside-teacher" in page
+    assert "teacher-outside" in page
+    assert "isOutsideRequestTeacher" in page
+    assert "studentHasTightAvailability" in page
+    assert "tight-avail" in page
+    assert "(空き少)" in page
+    assert "studentHasNoClosedMark" in page
+    assert "avail-miss" in page
+    assert "(空き入力もれ？)" in page
+    assert "studentHasNoRequestCount" in page
+    assert "request-miss" in page
+    assert "(コマ入力もれ？)" in page
+    assert "studentAllowsShift" in page
+    assert "allowShift" in page
+    assert "short-count-soft" in page
+    assert "studentsFromAssignedTeachers" in page
+    assert "homeCampus" in page
+    assert "ADD_DRAFT_KEY" in page
+    assert "studentCampuses" in page
     assert "/add" in page
     assert "roster" in page
     assert 'id="attr-panel"' in page
     assert 'id="attr-open"' in page
+    assert 'id="attr-notes"' in page
+    assert "注意事項" in page
+    assert 'id="attr-alone-ng"' in page
+    assert 'id="attr-alone-ng-wrap" hidden' in page
+    assert "二人きり対面NG" in page
+    assert "aloneNgTeachers" in page
+    assert "UI非表示中は既存値を維持" in page
+    assert "fillAloneNgTeachers" in page
+    assert "studentGenders" in page
+    assert "genderNeedsChaperone" in page
+    assert "非常勤の男講師と女生徒の対面" in page
+    assert 'id="attr-message"' in page
+    assert "syncAttrMessage" in page
+    assert "attrStudent !== target" in page
+    assert "closeAttrPanel()" in page
+    assert "confirmLeaveAttrIfNeeded" in page
+    assert "保存していませんがよいですか？" in page
+    assert "保存中なので待ってください" in page
     assert "attr-pending" in page
+    assert "studentAttrsFor" in page
+    assert "attrsComplete" in page
+    assert "survey-pending" in page
+    assert "surveyPendingStudents" in page
+    assert "surveyPendingTeachers" in page
+    assert "teacher-survey-pending" in page
+    assert "studentMessages" in page
+    assert 'id="student-message"' in page
+    assert "syncStudentMessage" in page
+    assert "formatSurveyMessage" in page
+    assert "PAYLOAD.courseStart" in page
     assert "ほどほど" in page
     assert "期限の強さ" in page
+    assert "attr-strength-wrap" in page
+    assert "syncAttrStrengthVisibility" in page
     assert "希望" in page
     assert "必須" in page
     assert "/attrs" in page
+    assert "refreshStudentAttrs" in page
+    assert "setAttrStatus" in page
+    assert "is-ok" in page
+    assert "未記入（→なし）" in page
+    assert "campusMove: \"\"" in page
     assert "studentAttrs" in page
     assert "saveAttrs" in page
+    assert "studentGroupRequests" in page
+    assert "STUDENT_GROUP_REQUESTS" in page
+    assert "集団・少人数申し込み" in page
+
+
+def test_student_group_requests_compacts_titles_by_kind():
+    day = date(2026, 12, 24)
+    sessions = [
+        GroupSession("講師A", "6年社会応用➀", "集団", Slot(day, 1), students=("生徒A", "生徒B")),
+        GroupSession("講師A", "6年社会応用②", "集団", Slot(day, 2), students=("生徒A",)),
+        GroupSession("講師B", "6年算数基礎②", "集団", Slot(day, 3), students=("生徒A",)),
+        GroupSession("講師B", "6年算数基礎④", "集団", Slot(day, 4), students=("生徒A",)),
+        GroupSession("講師C", "国語少人数①", "少人数", Slot(day, 2), students=("生徒A",)),
+        GroupSession("講師D", "社会少①", "少", Slot(day, 3), students=("生徒B",)),
+    ]
+    assert student_group_requests(sessions) == {
+        "生徒A": {
+            "集団": ["6年社会応用➀②", "6年算数基礎②④"],
+            "少人数": ["国語少人数①"],
+        },
+        "生徒B": {
+            "集団": ["6年社会応用➀"],
+            "少人数": ["社会少①"],
+        },
+    }
+
+
+def test_compact_group_titles_joins_circled_digits():
+    assert compact_group_titles(
+        ["6年社会応用➀", "6年社会応用②", "6年算数基礎④", "6年算数基礎②"]
+    ) == ["6年社会応用➀②", "6年算数基礎②④"]
 
 
 def test_request_lines_keep_subject_order_and_both_modes():

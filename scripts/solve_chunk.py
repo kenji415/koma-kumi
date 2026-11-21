@@ -5,10 +5,18 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from koma.model import Lesson, Mode, Placement, Role, Slot, StudentLimits, Teacher
+from koma.model import Lesson, Mode, Placement, Role, Slot, Student, StudentLimits, Teacher
 from koma.ng_pairs import NgRules
 from koma.solve import solve
 from koma.spread import SpreadProfile
+
+
+def _role(raw: str) -> Role:
+    text = str(raw or "").strip()
+    for item in Role:
+        if item.value == text:
+            return item
+    return Role.PART_TIME
 
 
 def main() -> None:
@@ -46,9 +54,26 @@ def main() -> None:
         for item in job.get("fixed", [])
     ]
     spread = {name: SpreadProfile.from_dict(item) for name, item in job.get("spread", {}).items()}
-    teachers = {
-        name: Teacher(name=name, family_name=name, role=Role.EMPLOYEE, duties={})
-        for name in job.get("employees") or []
+    teachers: dict[str, Teacher] = {}
+    for name in job.get("employees") or []:
+        teachers[name] = Teacher(name=name, family_name=name, role=Role.EMPLOYEE, duties={})
+    for name, meta in (job.get("teacher_meta") or {}).items():
+        teachers[name] = Teacher(
+            name=name,
+            family_name=name,
+            role=_role((meta or {}).get("role")),
+            duties={},
+            gender=str((meta or {}).get("gender") or ""),
+        )
+    students = {
+        name: Student(
+            name=name,
+            source_id=None,
+            campuses=(),
+            availability={},
+            gender=str(gender or ""),
+        )
+        for name, gender in (job.get("student_genders") or {}).items()
     }
     result = solve(
         lessons,
@@ -59,6 +84,7 @@ def main() -> None:
         spread=spread,
         online_desks=job.get("online_desks") or {},
         teachers=teachers,
+        students=students,
         ng=NgRules.from_payload(job.get("ng")),
         gap_free_holes=job.get("gap_free_holes", 1),
         gap_weight=job.get("gap_weight", 2),

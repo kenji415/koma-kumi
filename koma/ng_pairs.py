@@ -5,9 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
-from koma.model import Mode, Placement, Role, Teacher
+from koma.model import Mode, Placement, Role, Student, Teacher
 
 EMPLOYEE_PRESENCE_SPAN = 6
+
+GENDER_ALONE_MESSAGE = (
+    "非常勤の男講師と女生徒の対面は、同校舎同時限に他の対面講師か在籍社員が必要です"
+)
+EXPLICIT_ALONE_MESSAGE = "二人きり対面NGのため、同校舎同時限に他の対面講師か在籍社員が必要です"
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,37 @@ class NgRules:
 
 def is_alone_pair(rules: NgRules, teacher: str, student: str) -> bool:
     return (teacher, student) in rules.alone_pairs
+
+
+def gender_needs_chaperone(teacher: Teacher | None, student: Student | None) -> bool:
+    """非常勤の男講師 × 女生徒の対面は付き添い必須。社員・校長・管理は対象外。"""
+    if teacher is None or student is None:
+        return False
+    if teacher.role != Role.PART_TIME:
+        return False
+    if teacher.gender != "男":
+        return False
+    if student.gender != "女":
+        return False
+    return True
+
+
+def requires_chaperone(
+    rules: NgRules,
+    teacher_name: str,
+    student_name: str,
+    *,
+    teachers: dict[str, Teacher] | None = None,
+    students: dict[str, Student] | None = None,
+) -> str:
+    """付き添い必須なら理由文、不要なら空文字。"""
+    if is_alone_pair(rules, teacher_name, student_name):
+        return EXPLICIT_ALONE_MESSAGE
+    teacher = (teachers or {}).get(teacher_name)
+    student = (students or {}).get(student_name)
+    if gender_needs_chaperone(teacher, student):
+        return GENDER_ALONE_MESSAGE
+    return ""
 
 
 def is_meet_pair(rules: NgRules, left: str, right: str) -> bool:
@@ -84,7 +120,7 @@ def employee_names(teachers: list[Teacher] | dict[str, Teacher]) -> set[str]:
     return {
         teacher.name
         for teacher in items
-        if teacher.role in {Role.EMPLOYEE, Role.PRINCIPAL}
+        if teacher.role in {Role.EMPLOYEE, Role.PRINCIPAL, Role.MANAGER}
     }
 
 
@@ -123,13 +159,23 @@ def alone_problem(
     period: int,
     rules: NgRules,
     employees: set[str],
+    *,
+    teachers: dict[str, Teacher] | None = None,
+    students: dict[str, Student] | None = None,
 ) -> str:
     if (lesson.get("mode") or "") != "対面":
         return ""
     teacher = lesson.get("teacher") or ""
     student = lesson.get("student") or ""
     campus = lesson.get("campus") or ""
-    if not is_alone_pair(rules, teacher, student):
+    reason = requires_chaperone(
+        rules,
+        teacher,
+        student,
+        teachers=teachers,
+        students=students,
+    )
+    if not reason:
         return ""
     picture = []
     for row in entries:
@@ -150,7 +196,7 @@ def alone_problem(
         skip=None,
     ):
         return ""
-    return "二人きり対面NGのため、同校舎同時限に他の対面講師か在籍社員が必要です"
+    return reason
 
 
 def meet_problem(

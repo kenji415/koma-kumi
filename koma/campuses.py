@@ -61,8 +61,28 @@ def decide_face_campus(
     return FaceStatus.AMBIGUOUS, None, candidates
 
 
-def decide_online_campus(teacher: Teacher | None) -> str | None:
-    """オンラインでも講師は校舎にいる。出向校舎が1つだけのとき、その校舎に置く。"""
-    if teacher is None or len(teacher.duties) != 1:
+def decide_online_campus(
+    teacher: Teacher | None,
+    student_campuses: tuple[str, ...] | list[str] | None = None,
+) -> str | None:
+    """オンラインでも講師は校舎にいる。
+
+    出向が1校舎ならそこ。複数なら生徒校舎との交差を優先し、
+    決まらなければ四谷本部校、それも無ければ先頭の出向校舎。
+    """
+    if teacher is None or not teacher.duties:
         return None
-    return teacher.work_campuses[0]
+    campuses = list(teacher.work_campuses)
+    if len(campuses) == 1:
+        return campuses[0]
+    student_set = set(student_campuses or ())
+    overlap = [campus for campus in campuses if campus in student_set]
+    if len(overlap) == 1:
+        return overlap[0]
+    if len(overlap) > 1:
+        if "四谷本部校" in overlap:
+            return "四谷本部校"
+        return overlap[0]
+    if "四谷本部校" in campuses:
+        return "四谷本部校"
+    return campuses[0]

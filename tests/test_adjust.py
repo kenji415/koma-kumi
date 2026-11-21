@@ -87,6 +87,59 @@ def test_teacher_clash_campus_gap_and_desk_cap():
     assert full == "OL卓が埋まっています"
 
 
+def test_desk_cap_counts_student_staying_with_adjacent_face():
+    """対面の隣でOLを受ける生徒も卓を使うので、講師1人分の上限では置けない。"""
+    online = _lesson(mode="オンライン", period=1)
+    face = _lesson(student="生徒A", period=3, mode="対面", subject="国語", teacher="講師B")
+    other = _lesson(teacher="講師C", student="生徒B", period=4, mode="オンライン")
+    # other の講師卓1 + 移動OLの講師卓1 + 生徒卓1 > 上限1
+    blocked = move_problem(
+        [online, face, other],
+        online,
+        date(2026, 7, 21),
+        4,
+        student_codes={
+            "生徒A": {"2026-07-21|1": 1, "2026-07-21|3": 1, "2026-07-21|4": 1},
+            "生徒B": {"2026-07-21|4": 1},
+        },
+        teacher_codes={},
+        desks={"四谷本部校": 1},
+    )
+    assert blocked == "OL卓が埋まっています"
+    # 上限2なら講師1+生徒1でちょうど入る
+    ok = move_problem(
+        [online, face],
+        online,
+        date(2026, 7, 21),
+        4,
+        student_codes={"生徒A": {"2026-07-21|1": 1, "2026-07-21|3": 1, "2026-07-21|4": 1}},
+        teacher_codes={},
+        desks={"四谷本部校": 2},
+    )
+    assert ok == ""
+
+
+def test_desk_cap_blocks_adding_a_new_online_lesson():
+    """新規追加（entries にまだ無いコマ）でも卓上限を超えたら不可。"""
+    from koma.adjust import _slot_problem
+
+    held = _lesson(mode="オンライン", teacher="講師A", student="生徒A", period=4)
+    newbie = _lesson(mode="オンライン", teacher="講師B", student="生徒B", period=4)
+    blocked = _slot_problem(
+        [held],
+        newbie,
+        date(2026, 7, 21),
+        4,
+        student_codes={
+            "生徒A": {"2026-07-21|4": 1},
+            "生徒B": {"2026-07-21|4": 1},
+        },
+        teacher_codes={},
+        desks={"四谷本部校": 1},
+    )
+    assert blocked == "OL卓が埋まっています"
+
+
 def test_apply_move_rewrites_the_slot_without_checking_daily_caps(tmp_path):
     book = Workbook()
     sheet = book.active

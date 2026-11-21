@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 
 from koma.adjust import slot_facts
-from koma.calendar_html import closed_marks, request_lines, write_calendar
+from koma.calendar_html import closed_marks, group_kind_map, request_lines, write_calendar
 from koma.model import Survey
 
 _TIMETABLE = "時間割.xlsx"
@@ -108,6 +108,7 @@ def save_plan_as(root: Path, survey: Survey, source_plan: str, new_name: str | N
             request_lines(survey.students),
             slot_facts(survey),
             plan=name,
+            group_kinds=group_kind_map(survey),
         )
     except Exception:
         shutil.rmtree(destination, ignore_errors=True)

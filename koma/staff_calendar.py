@@ -101,11 +101,14 @@ def solve_staff_calendar(
     for teacher_index, teacher in enumerate(teachers):
         for day in days:
             off[teacher, day] = model.new_bool_var(f"off_{teacher_index}_{day.toordinal()}")
-        model.add(sum(off[teacher, day] for day in days) == holiday_count)
-        for day in group_days.get(teacher, set()):
+        blocked = group_days.get(teacher, set()) & course
+        free_days = [day for day in days if day not in blocked]
+        # 集団で公休日が足りないときは、置ける日数までに落とす
+        needed = min(holiday_count, len(free_days))
+        model.add(sum(off[teacher, day] for day in days) == needed)
+        for day in blocked:
             if (teacher, day) in off:
                 model.add(off[teacher, day] == 0)
-        blocked = group_days.get(teacher, set())
         for day in designated_holidays.get(teacher, set()):
             if day in course and (teacher, day) in off and day not in blocked:
                 model.add(off[teacher, day] == 1)
@@ -117,8 +120,13 @@ def solve_staff_calendar(
             horizon = list(days)
         if window <= len(horizon):
             for index in range(len(horizon) - window + 1):
+                slice_days = horizon[index : index + window]
+                course_slice = [day for day in slice_days if day in course]
+                # 集団で窓内の講習日が全部埋まっているときは、公休を置けず満たせないので見ない
+                if course_slice and all(day in blocked for day in course_slice):
+                    continue
                 terms = []
-                for day in horizon[index : index + window]:
+                for day in slice_days:
                     if day in course:
                         terms.append(off[teacher, day])
                     else:

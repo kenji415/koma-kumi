@@ -122,7 +122,15 @@ def main() -> None:
     part_result, staff = _slide_starts(survey, part_result, staff, holidays, days)
     timetable = Path("out") / "時間割.xlsx"
     write_timetable(timetable, survey, part_result, holidays, staff)
-    write_calendar(timetable, timetable.with_name("カレンダー.html"), closed_marks(survey), request_lines(survey.students))
+    from koma.calendar_html import group_kind_map
+
+    write_calendar(
+        timetable,
+        timetable.with_name("カレンダー.html"),
+        closed_marks(survey),
+        request_lines(survey.students),
+        group_kinds=group_kind_map(survey),
+    )
     print(f"nagata {len(placed) + len(added)}/{len(own)}")
 
 

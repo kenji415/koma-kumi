@@ -2,8 +2,8 @@ from datetime import date
 
 from openpyxl import Workbook
 
-from koma.load_survey import _load_student_limits, _parse_must_entry, _must_placements
-from koma.model import Mode, MustPlacement, Student
+from koma.load_survey import _day_schedule, _load_student_limits, _parse_must_entry, _must_placements
+from koma.model import Mode, MustPlacement, Student, WindowRequest
 
 
 def _student(name: str) -> Student:
@@ -38,6 +38,9 @@ def test_blank_cells_mean_no_for_flags_and_unlimited_counts():
 
 
 def test_default_row_fills_blank_limits_and_keeps_explicit_cells():
+    from koma.model import Course, Survey
+    from koma.student_attrs import attrs_payload
+
     book = Workbook()
     sheet = book.active
     sheet.append((None, "生徒名", "連続上限", "1日上限", "校舎移動", "対面OL同日受講", "連コマNG科目", "期限日", "期限の強さ"))
@@ -66,6 +69,21 @@ def test_default_row_fills_blank_limits_and_keeps_explicit_cells():
     assert other.max_gap == 1
     assert not any("アンケートにありません" in warning for warning in warnings)
     assert any(warning.startswith("生徒属性: デフォルト行は連続上限2") for warning in warnings)
+    # デフォルト継承の2はフォームには出さない（シート空欄のまま）
+    payload = attrs_payload(
+        Survey(
+            course=Course("夏期", date(2026, 7, 21), date(2026, 8, 31), 6),
+            students=students,
+            teachers=[],
+        )
+    )
+    assert payload["受験 1"]["maxConsecutive"] == ""
+    assert payload["受験 1"]["maxPerDay"] == "4"
+    assert payload["受験 1"]["campusMove"] == "あり"
+    assert payload["受験 1"]["maxGap"] == ""
+    assert payload["受験 9"]["maxConsecutive"] == ""
+    assert payload["受験 9"]["campusMove"] == ""
+    assert payload["受験 9"]["attendance"] == "ほどほど"
 
 
 def test_later_attribute_row_keeps_blank_cells_from_the_upper_row():
@@ -144,6 +162,56 @@ def test_must_placements_parse_only_the_filled_fields():
     )
 
 
+def test_day_schedule_reads_count_as_single_day_window():
+    warnings: list[str] = []
+    musts, windows = _day_schedule(
+        "12/29 2コマ,12/29 2コマ 算数,1/4,12/30 2限",
+        2,
+        warnings,
+        year=2026,
+        required=False,
+    )
+    assert warnings == []
+    assert musts == (
+        MustPlacement(day=date(2026, 1, 4), required=False),
+        MustPlacement(day=date(2026, 12, 30), period=2, required=False),
+    )
+    assert windows == (
+        WindowRequest(
+            start=date(2026, 12, 29),
+            end=date(2026, 12, 29),
+            count=2,
+            required=False,
+        ),
+        WindowRequest(
+            start=date(2026, 12, 29),
+            end=date(2026, 12, 29),
+            count=2,
+            required=False,
+            subject="算数",
+        ),
+    )
+
+
+def test_soft_must_day_count_loads_as_window_request():
+    book = Workbook()
+    sheet = book.active
+    sheet.append((None, "生徒名", "出来れば入れる日程"))
+    sheet.append((None, "受験　1", "12/29 2コマ"))
+    students = [_student("受験 1")]
+    warnings: list[str] = []
+    _load_student_limits(sheet, students, warnings, year=2026)
+    assert students[0].limits.must_placements == ()
+    assert students[0].limits.window_requests == (
+        WindowRequest(
+            start=date(2026, 12, 29),
+            end=date(2026, 12, 29),
+            count=2,
+            required=False,
+        ),
+    )
+
+
 def test_login_sheet_marks_editors_and_passwords():
     from koma.load_survey import _load_logins
 
@@ -154,13 +222,39 @@ def test_login_sheet_marks_editors_and_passwords():
     sheet.append(("海田　真凛", "編集", "umida", "matsuura"))
     sheet.append(("清水　栄太", None, "shimizu", None))
     warnings: list[str] = []
-    accounts = _load_logins(sheet, warnings)
+    from koma.load_survey import ensure_staff_login
+
+    accounts = ensure_staff_login(_load_logins(sheet, warnings))
     assert [
         (item.name, item.username, item.can_edit, item.password) for item in accounts
     ] == [
         ("海田 真凛", "umida", True, "matsuura"),
-        ("清水 栄太", "shimizu", False, "shimizu"),
+        ("清水 栄太", "shimizu", True, "shimizu"),
+        ("スタッフ", "staff", False, "staff"),
     ]
+    named = [item for item in accounts if item.username != "staff"]
+    assert all(item.can_view_all and item.can_save_attrs and item.can_edit for item in named)
+    staff = next(item for item in accounts if item.username == "staff")
+    assert staff.can_view_all is True
+    assert staff.can_save_attrs is True
+    assert staff.can_edit is False
+
+
+def test_roster_loads_manager_role():
+    from koma.load_survey import _load_roster
+    from koma.model import Role
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "講師属性"
+    sheet.append(("講師名", "属性", "四谷本部校"))
+    sheet.append(("吉岡　英慈", "管理", 1))
+    warnings: list[str] = []
+    teachers, _campuses = _load_roster(sheet, warnings)
+    assert len(teachers) == 1
+    assert teachers[0].name == "吉岡 英慈"
+    assert teachers[0].role == Role.MANAGER
+    assert warnings == []
 
 
 def test_teacher_holiday_sheet_loads_regular_weekdays_and_designated_days():
