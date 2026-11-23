@@ -9,8 +9,8 @@ from openpyxl import load_workbook
 
 from koma.calendar_html import read_timetable, student_group_requests
 from koma.desks import ol_desk_problem
-from koma.model import Role, Student, Survey, Teacher
-from koma.ng_pairs import NgRules, alone_problem, employee_names, meet_problem
+from koma.model import Mode, Role, Student, Survey, Teacher
+from koma.ng_pairs import NgRules, alone_problem, employee_names, meet_problem, unlock_problem
 from koma.student_attrs import attrs_payload
 
 _WEEKDAYS = "月火水木金土日"
@@ -43,6 +43,20 @@ def slot_facts(survey: Survey) -> dict:
         name = session.teacher.name if session.teacher is not None else session.teacher_name
         if name:
             group_requests[name] = group_requests.get(name, 0) + 1
+    # 現状の担当などで確定した対面校舎（生徒 → 科目|講師 / 講師 → 校舎）
+    face_campuses: dict[str, dict[str, str]] = {}
+    for student in survey.students:
+        by_key: dict[str, str] = {}
+        for contract in student.contracts:
+            if contract.mode != Mode.FACE or not contract.campus or contract.count <= 0:
+                continue
+            teacher = contract.teacher.name if contract.teacher is not None else contract.teacher_name
+            if not teacher:
+                continue
+            by_key[f"{contract.subject}|{teacher}"] = contract.campus
+            by_key.setdefault(teacher, contract.campus)
+        if by_key:
+            face_campuses[student.name] = by_key
     return {
         "courseName": survey.course.name,
         "students": students,
@@ -64,10 +78,14 @@ def slot_facts(survey: Survey) -> dict:
             for student in survey.students
             if student.assigned_teachers
         },
+        "faceCampuses": face_campuses,
         "teacherMeta": {
             teacher.name: {
                 "role": teacher.role.value,
                 "campuses": list(teacher.work_campuses),
+                "unlockCampuses": [
+                    campus for campus, duty in teacher.duties.items() if duty.can_unlock
+                ],
                 "gender": teacher.gender or "",
             }
             for teacher in survey.teachers
@@ -320,6 +338,123 @@ def apply_delete(path: Path, spec: dict) -> str:
     return ""
 
 
+def apply_teacher_duty(path: Path | None, survey: Survey, survey_file: Path, spec: dict) -> tuple[str, dict]:
+    """講師の出勤希望を切り替え。必要ならその枠の個別授業を消してからアンケート最新行を更新。"""
+    from koma.teacher_duty import (
+        apply_duty_to_survey,
+        duty_payload_for,
+        duty_teacher_or_reason,
+        update_local_duty,
+    )
+
+    teacher = str(spec.get("teacher") or "").strip()
+    try:
+        day = date.fromisoformat(str(spec.get("date") or ""))
+        period = int(spec.get("period"))
+        code = int(spec.get("code"))
+    except (TypeError, ValueError):
+        return "日付・時限・出勤コードが不正です", {}
+    if not teacher:
+        return "講師名がありません", {}
+    if code not in (0, 1):
+        return "出勤コードは0か1です", {}
+
+    _matched, reason = duty_teacher_or_reason(survey, teacher)
+    if reason:
+        return reason, {}
+
+    reason = update_local_duty(survey_file, teacher, day, period, code)
+    if reason:
+        return reason, {}
+
+    apply_duty_to_survey(survey, teacher, day, period, code)
+
+    if spec.get("deleteLessons") and path is not None:
+        reason = _delete_teacher_slot(path, teacher, day, period)
+        if reason:
+            return reason, {}
+
+    payload = duty_payload_for(survey, teacher)
+    payload["day"] = day.isoformat()
+    payload["period"] = period
+    payload["code"] = code
+    return "", payload
+
+
+def push_teacher_duty_google(teacher: str, day: date, period: int, code: int) -> str:
+    from koma.teacher_duty import push_duty_to_google
+
+    return push_duty_to_google(teacher, day, period, code)
+
+
+def apply_student_attend(survey: Survey, survey_file: Path, spec: dict) -> tuple[str, dict]:
+    """生徒の通塾希望を切り替え。アンケート最新行を更新。"""
+    from koma.student_attend import (
+        apply_attend_to_survey,
+        attend_payload_for,
+        student_or_reason,
+        update_local_attend,
+    )
+
+    student = str(spec.get("student") or "").strip()
+    try:
+        day = date.fromisoformat(str(spec.get("date") or ""))
+        period = int(spec.get("period"))
+        code = int(spec.get("code"))
+    except (TypeError, ValueError):
+        return "日付・時限・通塾コードが不正です", {}
+    if not student:
+        return "生徒名がありません", {}
+    if code not in (0, 1, 2):
+        return "通塾コードは0・1・2です", {}
+
+    _matched, reason = student_or_reason(survey, student)
+    if reason:
+        return reason, {}
+
+    reason = update_local_attend(survey_file, student, day, period, code)
+    if reason:
+        return reason, {}
+
+    apply_attend_to_survey(survey, student, day, period, code)
+    payload = attend_payload_for(survey, student)
+    payload["day"] = day.isoformat()
+    payload["period"] = period
+    payload["code"] = code
+    return "", payload
+
+
+def push_student_attend_google(student: str, day: date, period: int, code: int) -> str:
+    from koma.student_attend import push_attend_to_google
+
+    return push_attend_to_google(student, day, period, code)
+
+
+def _delete_teacher_slot(path: Path, teacher: str, day: date, period: int) -> str:
+    """その講師・日時の個別授業をすべて消す。"""
+    entries = read_timetable(path)
+    day_text = day.isoformat()
+    targets = [
+        row
+        for row in entries
+        if row.get("kind") in _MOVABLE
+        and str(row.get("teacher") or "") == teacher
+        and str(row.get("date") or "") == day_text
+        and int(row.get("period") or 0) == period
+    ]
+    for lesson in targets:
+        spec = {
+            "kind": lesson.get("kind"),
+            "teacher": lesson.get("teacher"),
+            "student": lesson.get("student"),
+            "subject": lesson.get("subject"),
+            "mode": lesson.get("mode"),
+            "from": {"date": lesson.get("date"), "period": lesson.get("period")},
+        }
+        _delete_row(path, spec)
+    return ""
+
+
 def apply_add(path: Path, survey: Survey, spec: dict) -> str:
     """空き時限に個別授業を1行追加する。"""
     try:
@@ -462,6 +597,10 @@ def _slot_problem(
         return "隣のコマと校舎が違うので、移動の1コマがありません"
     if _travel_clash(entries, lesson, "teacher", teacher, day, period, campus):
         return "隣のコマと校舎が違うので、移動の1コマがありません"
+    if _campus_moves_exceeded(entries, lesson, "student", student, day, period, campus):
+        return "同じ日の校舎移動は1回までです"
+    if _campus_moves_exceeded(entries, lesson, "teacher", teacher, day, period, campus):
+        return "同じ日の校舎移動は1回までです"
     # オンライン講師卓 + 対面と連続して校舎でOLを受ける生徒卓
     picture: list[dict] = []
     found = False
@@ -504,6 +643,16 @@ def _slot_problem(
     )
     if alone:
         return alone
+    unlock = unlock_problem(
+        entries,
+        lesson,
+        day,
+        period,
+        set(employees or ()),
+        teachers=teachers,
+    )
+    if unlock:
+        return unlock
     return ""
 
 
@@ -537,6 +686,8 @@ def _travel_clash(
     for row in entries:
         if row is lesson or row.get("kind") == "公休" or not row.get("period"):
             continue
+        if field == "student" and row.get("mode") != "対面":
+            continue
         if row.get(field) != person or row.get("date") != iso:
             continue
         other = row.get("campus") or ""
@@ -545,6 +696,41 @@ def _travel_clash(
         if abs(int(row["period"]) - period) == 1:
             return True
     return False
+
+
+def _campus_moves_exceeded(
+    entries: list[dict],
+    lesson: dict,
+    field: str,
+    person: str,
+    day: date,
+    period: int,
+    campus: str,
+) -> bool:
+    """同じ人の1日の校舎遷移が2回以上になる配置なら真。"""
+    if not person or not campus:
+        return False
+    if field == "student" and lesson.get("mode") != "対面":
+        return False
+    iso = day.isoformat()
+    points: list[tuple[int, str]] = [(period, campus)]
+    for row in entries:
+        if row is lesson or row.get("kind") == "公休" or not row.get("period"):
+            continue
+        if field == "student" and row.get("mode") != "対面":
+            continue
+        if row.get(field) != person or row.get("date") != iso:
+            continue
+        other = row.get("campus") or ""
+        if not other:
+            continue
+        points.append((int(row["period"]), other))
+    points.sort()
+    sequence: list[str] = []
+    for _period, name in points:
+        if not sequence or sequence[-1] != name:
+            sequence.append(name)
+    return max(0, len(sequence) - 1) >= 2
 
 
 def _online_teachers(entries: list[dict], lesson: dict, day: date, period: int, campus: str) -> set[str]:

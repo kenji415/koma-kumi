@@ -9,7 +9,7 @@ from pathlib import Path
 
 from koma.adjust import slot_facts
 from koma.calendar_html import closed_marks, group_kind_map, request_lines, write_calendar
-from koma.campuses import decide_online_campus
+from koma.campuses import resolve_ambiguous_face_campuses
 from koma.google_sheet import pull_survey_xlsx
 from koma.load_survey import load_survey
 from koma.model import FaceStatus, Lesson, Mode, Placement, Slot
@@ -21,6 +21,7 @@ from koma.report import (
     write_timetable,
 )
 from koma.solve import (
+    align_online_campus_with_face_day,
     employee_gap_settings,
     exclude_busy,
     expand_lessons,
@@ -29,6 +30,8 @@ from koma.solve import (
     mix_adjacent_subjects,
     close_excess_gaps,
     pull_teacher_holes,
+    refill_unplaced_lessons,
+    refill_with_local_swaps,
     scatter_leftover_subjects,
     slide_teacher_blocks,
     slots_open_for,
@@ -207,8 +210,8 @@ def write_summary(part_lines, holiday_result, teachers, holidays, group_days, da
     lines.append("")
     lines.append(f"常勤公休: {holiday_result.status_name}")
     lines.append(
-        "社員と校長を常勤とする。非常勤に公休はない。"
-        "講師属性の通常公休の曜日は期間直前直後も連勤に数える。指定公休は期間内で固定。"
+        "社員・校長・管理を常勤とする。非常勤に公休はない。"
+        "講師属性の通常公休の曜日は期間直前直後も連勤に数える。指定公休は期間内で固定し、規定日数より多いときはその分だけ公休を増やす。"
     )
     for teacher in teachers:
         offs = holidays.get(teacher.name, [])
@@ -304,7 +307,12 @@ def _slide_starts(survey, part_result, staff_placements, holidays, days, busy_te
         online_desks=survey.course.online_desk_limits,
         limits=limits,
     )
-    moved = remixed[len(holds) :]
+    aligned = align_online_campus_with_face_day(
+        remixed,
+        teachers=teachers,
+        online_desks=survey.course.online_desk_limits,
+    )
+    moved = aligned[len(holds) :]
     part_count = len(part_result.placements) if part_result is not None else 0
     if part_result is not None:
         part_result.placements = moved[:part_count]
@@ -327,12 +335,10 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
     except Exception as error:
         log(f"survey pull skipped: {error}")
     survey = load_survey(survey_file)
-    log("part-time")
-    part_lines, part_result = _solve_section(survey, seed)
-    latest = [f"  {warning}" for warning in survey.warnings if "最終行" in warning]
-    if latest:
-        part_lines = ["同じ人の再送信は最終行だけを使う", *latest, ""] + part_lines
-    log(part_lines[3] if len(part_lines) > 3 else "part-time done")
+    resolve_notes = resolve_ambiguous_face_campuses(survey)
+    survey.warnings.extend(resolve_notes)
+    for note in resolve_notes:
+        log(note)
 
     teachers = _full_time_teachers(survey)
     days = course_days(survey.course.start, survey.course.end)
@@ -350,10 +356,20 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
         designated_holidays={teacher.name: set(teacher.designated_holidays) for teacher in teachers},
     )
     log(holiday_result.status_name)
-    holidays = holiday_result.holidays if holiday_result.status_name in ("OPTIMAL", "FEASIBLE") else {}
-    write_timetable(timetable, survey, part_result, holidays, [])
-    write_summary(part_lines, holiday_result, teachers, holidays, group_days, days, [])
-    log(f"saved base {timetable}")
+    if holiday_result.status_name in ("OPTIMAL", "FEASIBLE"):
+        holidays = holiday_result.holidays
+    else:
+        # 解けないときも指定公休だけは残し、常勤個別は組む
+        log(f"holidays {holiday_result.status_name}: keep designated leave days only")
+        course = set(days)
+        holidays = {}
+        for teacher in teachers:
+            blocked = group_days.get(teacher.name, set()) & course
+            holidays[teacher.name] = sorted(
+                day
+                for day in teacher.designated_holidays
+                if day in course and day not in blocked
+            )
 
     students = {student.name: student for student in survey.students}
     horizon = [Slot(day, period) for day in days for period in range(1, 9)]
@@ -361,9 +377,6 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
     holds = group_holds(survey.group_sessions)
     taken: set[tuple[str, Slot]] = {(item.lesson.student, item.slot) for item in holds}
     fixed_placements: list[Placement] = list(holds)
-    if part_result is not None:
-        taken.update((item.lesson.student, item.slot) for item in part_result.placements)
-        fixed_placements.extend(part_result.placements)
     limits = {student.name: student.limits for student in survey.students}
     spread = build_spread_profiles(survey.students, survey.course.start, survey.course.end)
     ng_payload = getattr(survey.ng, "to_payload", lambda: {})()
@@ -373,7 +386,16 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
         if teacher.role.value in {"社員", "校長", "管理"}
     ]
     teacher_meta = {
-        teacher.name: {"role": teacher.role.value, "gender": teacher.gender or ""}
+        teacher.name: {
+            "role": teacher.role.value,
+            "gender": teacher.gender or "",
+            "noUnlockCampuses": [
+                campus for campus, duty in teacher.duties.items() if not duty.can_unlock
+            ],
+            "unlockCampuses": [
+                campus for campus, duty in teacher.duties.items() if duty.can_unlock
+            ],
+        }
         for teacher in survey.teachers
     }
     student_genders = {
@@ -392,17 +414,19 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
             for contract in contracts_for_teacher(survey, teacher.name)
             if (contract.mode == Mode.FACE and contract.face_status == FaceStatus.FIXED) or contract.mode == Mode.ONLINE
         ]
-        own = expand_lessons(contracts, online_campus=decide_online_campus(teacher))
+        own = expand_lessons(contracts, allow_online_campus_choice=True)
         order.append((len(own), teacher, own))
     demands = [count for count, _teacher, _own in order]
+    log("staff-first")
+    write_timetable(timetable, survey, None, holidays, [])
     for demand, teacher, own in sorted(order, key=lambda item: item[0], reverse=True):
         free_holes, gap_weight = employee_gap_settings(demand, demands, slots=slot_count)
         if own and free_holes == 0 and gap_weight > 0:
             busy_teachers.add(teacher.name)
-        if not own or teacher.name not in holidays:
+        if not own:
             counts.append((teacher.name, demand, 0))
             continue
-        off = set(holidays[teacher.name])
+        off = set(holidays.get(teacher.name, []))
         work = [slot for slot in horizon if slot.day not in off]
         candidates: dict[str, list[Slot]] = {}
         for lesson in own:
@@ -413,7 +437,13 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
             candidates[lesson.id] = list(
                 feasible_slots(lesson, student, available, work, blocked.get(teacher.name))
             )
-        own.sort(key=lambda lesson: len(candidates.get(lesson.id, [])))
+        # 対面を先に固定してからOLを寄せる（同日の実施校を揃えるため）
+        own.sort(
+            key=lambda lesson: (
+                0 if lesson.mode == Mode.FACE else 1,
+                len(candidates.get(lesson.id, [])),
+            )
+        )
         log(f"solve {teacher.name} {demand}")
         placed_here: list[Placement] = []
         teacher_busy: set[Slot] = set()
@@ -437,12 +467,75 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
                     student_genders=student_genders,
                 )
             )
-            staff_so_far = staff_placements + placed_here
-            write_timetable(timetable, survey, part_result, holidays, staff_so_far)
+            write_timetable(timetable, survey, None, holidays, staff_placements + placed_here)
         staff_placements.extend(placed_here)
         counts.append((teacher.name, demand, len(placed_here)))
-        write_summary(part_lines, holiday_result, teachers, holidays, group_days, days, counts)
         log(f"placed {teacher.name} {len(placed_here)}/{demand}")
+
+    log("part-time")
+    part_lines, part_result = _solve_section(
+        survey, seed, fixed_extra=list(holds) + list(staff_placements)
+    )
+    latest = [f"  {warning}" for warning in survey.warnings if "最終行" in warning]
+    if latest:
+        part_lines = ["同じ人の再送信は最終行だけを使う", *latest, ""] + part_lines
+    if resolve_notes:
+        part_lines = part_lines + ["", "対面校舎の自動確定", *[f"  {note}" for note in resolve_notes]]
+    log(part_lines[3] if len(part_lines) > 3 else "part-time done")
+    write_summary(part_lines, holiday_result, teachers, holidays, group_days, days, counts)
+    write_timetable(timetable, survey, part_result, holidays, staff_placements)
+    log(f"saved base {timetable}")
+
+    part_list = list(part_result.placements) if part_result is not None else []
+    before_staff = len(staff_placements)
+    before_part = len(part_list)
+    log("refill unplaced")
+    staff_placements, part_list, filled = refill_unplaced_lessons(
+        survey,
+        staff_placements=staff_placements,
+        part_placements=part_list,
+        holidays=holidays,
+        days=days,
+        seed=seed,
+    )
+    if part_result is not None:
+        part_result.placements = part_list
+        part_result.placed_count = len(part_list)
+    log(
+        f"refill +{filled} "
+        f"staff {before_staff}->{len(staff_placements)} "
+        f"part {before_part}->{len(part_list)}"
+    )
+    log("refill local swaps")
+    before_staff_swap = len(staff_placements)
+    before_part_swap = len(part_list)
+    staff_placements, part_list, swapped = refill_with_local_swaps(
+        survey,
+        staff_placements=staff_placements,
+        part_placements=part_list,
+        holidays=holidays,
+        days=days,
+        seed=seed,
+    )
+    if part_result is not None:
+        part_result.placements = part_list
+        part_result.placed_count = len(part_list)
+    log(
+        f"swap +{swapped} "
+        f"staff {before_staff_swap}->{len(staff_placements)} "
+        f"part {before_part_swap}->{len(part_list)}"
+    )
+    # 再埋め後の講師別件数で summary を更新
+    by_teacher: dict[str, int] = {}
+    for item in staff_placements:
+        by_teacher[item.lesson.teacher] = by_teacher.get(item.lesson.teacher, 0) + 1
+    refreshed = []
+    for name, demand, _old in counts:
+        refreshed.append((name, demand, by_teacher.get(name, 0)))
+    counts = refreshed
+    write_summary(part_lines, holiday_result, teachers, holidays, group_days, days, counts)
+    write_timetable(timetable, survey, part_result, holidays, staff_placements)
+
     part_result, staff_placements = _slide_starts(
         survey, part_result, staff_placements, holidays, days, busy_teachers
     )

@@ -21,7 +21,7 @@ def _workbook(path):
     course["E2"] = 6
 
     roster = book.create_sheet("講師属性")
-    roster.append(["講師名", "属性", "四谷本部校", "東京校", "横浜校"])
+    roster.append(["講師名", "属性", "四谷校", "東京校", "横浜校"])
     roster.append(["太田　陽光", "社員", None, 1, None])
     roster.append(["吉野　真治", "校長", 1, None, None])
     roster.append(["宮下　善紀", "非常勤", 2, None, None])
@@ -29,7 +29,7 @@ def _workbook(path):
     roster.append(["森　鉄之助", "非常勤", None, None, None])
 
     teachers = book.create_sheet("非常勤アンケート")
-    teacher_header = ["id", "hash", "teacher_name", "email", "四谷本部校", "東京校", "横浜校", "message", "created", "modified", "d_0721_1", "d_0721_2"]
+    teacher_header = ["id", "hash", "teacher_name", "email", "四谷校", "東京校", "横浜校", "message", "created", "modified", "d_0721_1", "d_0721_2"]
     teachers.append(teacher_header)
     teachers.append([1, "h", "宮下", None, 1, 0, 0, None, None, None, 1, 0])
     teachers.append([2, "h", "森", None, 1, 0, 0, None, None, None, 1, 1])
@@ -38,7 +38,7 @@ def _workbook(path):
     students = book.create_sheet("生徒アンケート")
     student_header = [
         "id", "hash", "student_name",
-        "四谷本部校", "東京校", "横浜校",
+        "四谷校", "東京校", "横浜校",
         "sansu_p", "sansu_ol", "sansu_teacher",
         "kokugo_p", "kokugo_ol", "kokugo_teacher",
         "rika_p", "rika_ol", "rika_teacher",
@@ -102,15 +102,15 @@ def test_face_campus_follows_teacher_assignment(tmp_path):
 
     yotsuya = next(student for student in survey.students if student.name == "四谷の生徒")
     kokugo = yotsuya.contracts[0]
-    assert kokugo.campus == "四谷本部校"
-    assert kokugo.teacher.duties["四谷本部校"].can_unlock is False
+    assert kokugo.campus == "四谷校"
+    assert kokugo.teacher.duties["四谷校"].can_unlock is False
     assert kokugo.teacher.availability is not None
 
     mori = next(student for student in survey.students if student.name == "森の生徒")
     assert mori.contracts[0].face_status == FaceStatus.CAMPUS_UNSET
     assert mori.contracts[0].campus is None
     mori_teacher = next(teacher for teacher in survey.teachers if teacher.family_name == "森")
-    assert mori_teacher.survey_campuses == ("四谷本部校",)
+    assert mori_teacher.survey_campuses == ("四谷校",)
     assert mori_teacher.duties == {}
 
 
@@ -120,7 +120,7 @@ def test_principal_stays_principal(tmp_path):
     survey = load_survey(path)
     principal = next(teacher for teacher in survey.teachers if teacher.family_name == "吉野")
     assert principal.role == Role.PRINCIPAL
-    assert principal.duties["四谷本部校"].can_unlock is True
+    assert principal.duties["四谷校"].can_unlock is True
 
 
 def test_two_campuses_stay_ambiguous():
@@ -129,14 +129,14 @@ def test_two_campuses_stay_ambiguous():
         family_name="吉岡",
         role=Role.EMPLOYEE,
         duties={
-            "四谷本部校": CampusDuty("四谷本部校", True),
+            "四谷校": CampusDuty("四谷校", True),
             "横浜校": CampusDuty("横浜校", True),
         },
     )
-    status, campus, candidates = decide_face_campus(("四谷本部校", "横浜校"), teacher)
+    status, campus, candidates = decide_face_campus(("四谷校", "横浜校"), teacher)
     assert status == FaceStatus.AMBIGUOUS
     assert campus is None
-    assert candidates == ("四谷本部校", "横浜校")
+    assert candidates == ("四谷校", "横浜校")
 
 
 def test_group_schedule_matches_title_and_keeps_exact_characters(tmp_path):
@@ -258,11 +258,11 @@ def test_online_desk_limits_follow_the_header():
     book = Workbook()
     sheet = book.active
     sheet["B4"] = "校舎OL卓数"
-    sheet["B5"] = "四谷本部校"
+    sheet["B5"] = "四谷校"
     sheet["C5"] = "京都駅前校"
     sheet["B6"] = 10
     sheet["C6"] = 2
-    assert _load_online_desks(sheet) == {"四谷本部校": 10, "京都駅前校": 2}
+    assert _load_online_desks(sheet) == {"四谷校": 10, "京都駅前校": 2}
     assert _load_online_desks(Workbook().active) == {}
 
 
@@ -279,7 +279,7 @@ def test_plcode_headers_map_to_campus_names():
         ("代々木校", 5),
         ("自由が丘校", 6),
         ("御茶ノ水校", 11),
-        ("四谷本部校", 12),
+        ("四谷校", 12),
         ("京都駅前校", 13),
         ("麻布十番校", 14),
     ]

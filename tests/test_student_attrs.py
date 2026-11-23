@@ -280,7 +280,7 @@ def test_teacher_may_edit_from_assigned_teachers_without_contract():
     assert teacher_may_edit_attrs(survey, viewer, "受験 3") == ""
 
 
-def test_staff_login_can_save_attrs_but_not_lessons():
+def test_staff_login_can_edit_and_save_attrs():
     survey = Survey(
         course=_course(),
         students=[_student("受験 1", "担当花子")],
@@ -293,9 +293,9 @@ def test_staff_login_can_save_attrs_but_not_lessons():
     assert any(item.username == "staff" for item in survey.logins)
     assert STAFF_LOGIN.can_view_all is True
     assert STAFF_LOGIN.can_save_attrs is True
-    assert STAFF_LOGIN.can_edit is False
+    assert STAFF_LOGIN.can_edit is True
     assert teacher_may_edit_attrs(survey, staff, "受験 1") == ""
-    assert editor_may_change(survey, staff) == "編集権限がありません"
+    assert editor_may_change(survey, staff) == ""
 
 
 def test_principal_sees_campus_colleague_students():

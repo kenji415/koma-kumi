@@ -86,7 +86,9 @@ def _parse_assign_body(subject: str, body: str, normalize_name) -> list[CurrentT
             index += 1
         campus = None
         if index < len(tokens) and tokens[index].endswith("校"):
-            campus = tokens[index]
+            from koma.campuses import normalize_campus
+
+            campus = normalize_campus(tokens[index]) or None
             index += 1
         teacher_name = normalize_name(" ".join(name_parts))
         if not teacher_name or teacher_name in {"講師", "先生"}:
@@ -109,6 +111,8 @@ def _bind_face_campus(
     *,
     ambiguous: bool,
 ) -> tuple[FaceStatus, str | None, tuple[str, ...]]:
+    from koma.campuses import duty_campus, normalize_campus
+
     status, campus, candidates = decide_face_campus(
         student.campuses,
         teacher,
@@ -116,14 +120,11 @@ def _bind_face_campus(
     )
     if teacher is None and not ambiguous:
         status = FaceStatus.TEACHER_UNKNOWN
-    preferred = assign.campus
-    if (
-        preferred
-        and teacher is not None
-        and preferred in teacher.duties
-        and (not student.campuses or preferred in student.campuses)
-    ):
-        return FaceStatus.FIXED, preferred, (preferred,)
+    preferred = duty_campus(teacher, assign.campus)
+    if preferred:
+        student_set = {normalize_campus(item) for item in student.campuses if item}
+        if not student_set or preferred in student_set:
+            return FaceStatus.FIXED, preferred, (preferred,)
     return status, campus, candidates
 
 
@@ -218,19 +219,19 @@ def apply_current_teachers(
                 if contract.subject != subject:
                     new_contracts.append(contract)
                     continue
+                # 科目担当が1人で OL と書いてあれば、アンケートが対面でもOLに寄せる
+                mode = assign.mode if assign.mode == Mode.ONLINE else contract.mode
                 new_contracts.append(
                     Contract(
                         student_name=contract.student_name,
                         subject=contract.subject,
                         teacher_name=teacher_name,
-                        mode=contract.mode,
+                        mode=mode,
                         count=contract.count,
                         teacher=teacher,
-                        face_status=status if contract.mode == Mode.FACE else contract.face_status,
-                        campus=campus if contract.mode == Mode.FACE else contract.campus,
-                        campus_candidates=candidates
-                        if contract.mode == Mode.FACE
-                        else contract.campus_candidates,
+                        face_status=status if mode == Mode.FACE else contract.face_status,
+                        campus=campus if mode == Mode.FACE else contract.campus,
+                        campus_candidates=candidates if mode == Mode.FACE else contract.campus_candidates,
                     )
                 )
         else:
@@ -426,6 +427,150 @@ def teacher_name_allowed(teacher_name: str, allowed: tuple[str, ...]) -> bool:
         if compact == label or compact.startswith(label) or label.startswith(compact):
             return True
     return False
+
+
+def _face_campus_used_by_teacher(
+    student: Student,
+    teacher_name: str,
+    *,
+    extra: list[Contract] | None = None,
+) -> str | None:
+    """同じ生徒の他科目で、その講師がすでに確定している対面校舎。"""
+    for contract in (*(extra or ()), *student.contracts):
+        if contract.mode != Mode.FACE or contract.face_status != FaceStatus.FIXED:
+            continue
+        if not contract.campus:
+            continue
+        label = contract.teacher.name if contract.teacher is not None else contract.teacher_name
+        if teacher_name_allowed(label, (teacher_name,)) or teacher_name_allowed(
+            teacher_name, (label,)
+        ):
+            return contract.campus
+    return None
+
+
+def auto_approve_survey_teachers(student: Student, teachers: list[Teacher]) -> list[str]:
+    """現状の担当に無い科目でも、アンケート講師が決まっていれば自動許可する。
+
+    対面校舎は、同じ講師の他科目確定校舎 → 生徒×講師の交差、の順。
+    戻り値は自動許可した「科目」。
+    """
+    from koma.campuses import decide_face_campus, duty_campus, normalize_campus
+    from koma.load_survey import _match_teacher
+
+    approved = {
+        subject: list(names) for subject, names in (student.assigned_teachers or {}).items() if names
+    }
+    added: list[str] = []
+    rebuilt: list[Contract] = []
+    for contract in student.contracts:
+        if approved.get(contract.subject):
+            rebuilt.append(contract)
+            continue
+        raw = contract.teacher.name if contract.teacher is not None else contract.teacher_name
+        matched = contract.teacher
+        ambiguous = False
+        if matched is None:
+            matched, ambiguous = _match_teacher(raw, teachers)
+        if matched is None or ambiguous:
+            rebuilt.append(contract)
+            continue
+        names = approved.setdefault(contract.subject, [])
+        if matched.name not in names:
+            names.append(matched.name)
+            if contract.subject not in added:
+                added.append(contract.subject)
+        if contract.mode != Mode.FACE:
+            rebuilt.append(
+                Contract(
+                    student_name=contract.student_name,
+                    subject=contract.subject,
+                    teacher_name=matched.name,
+                    mode=contract.mode,
+                    count=contract.count,
+                    teacher=matched,
+                    face_status=contract.face_status,
+                    campus=contract.campus,
+                    campus_candidates=contract.campus_candidates,
+                )
+            )
+            continue
+        hint = _face_campus_used_by_teacher(student, matched.name, extra=rebuilt)
+        preferred = duty_campus(matched, hint) if hint else None
+        if preferred:
+            student_set = {normalize_campus(item) for item in student.campuses if item}
+            if not student_set or preferred in student_set:
+                rebuilt.append(
+                    Contract(
+                        student_name=contract.student_name,
+                        subject=contract.subject,
+                        teacher_name=matched.name,
+                        mode=contract.mode,
+                        count=contract.count,
+                        teacher=matched,
+                        face_status=FaceStatus.FIXED,
+                        campus=preferred,
+                        campus_candidates=(preferred,),
+                    )
+                )
+                continue
+        status, campus, candidates = decide_face_campus(student.campuses, matched)
+        if status == FaceStatus.AMBIGUOUS and hint:
+            want = normalize_campus(hint)
+            if want in candidates:
+                status, campus, candidates = FaceStatus.FIXED, want, (want,)
+        rebuilt.append(
+            Contract(
+                student_name=contract.student_name,
+                subject=contract.subject,
+                teacher_name=matched.name,
+                mode=contract.mode,
+                count=contract.count,
+                teacher=matched,
+                face_status=status,
+                campus=campus,
+                campus_candidates=candidates,
+            )
+        )
+
+    student.contracts = rebuilt
+    student.assigned_teachers = {subject: tuple(names) for subject, names in approved.items()}
+    if not added:
+        return added
+
+    # 同じバッチで後から確定した校舎を、先に処理した自動許可科目へ寄せ直す
+    rebuilt = []
+    for contract in student.contracts:
+        if contract.mode != Mode.FACE or contract.face_status == FaceStatus.FIXED:
+            rebuilt.append(contract)
+            continue
+        if contract.subject not in added or contract.teacher is None:
+            rebuilt.append(contract)
+            continue
+        hint = _face_campus_used_by_teacher(student, contract.teacher.name, extra=rebuilt)
+        preferred = duty_campus(contract.teacher, hint) if hint else None
+        if not preferred:
+            rebuilt.append(contract)
+            continue
+        student_set = {normalize_campus(item) for item in student.campuses if item}
+        if student_set and preferred not in student_set:
+            rebuilt.append(contract)
+            continue
+        rebuilt.append(
+            Contract(
+                student_name=contract.student_name,
+                subject=contract.subject,
+                teacher_name=contract.teacher.name,
+                mode=contract.mode,
+                count=contract.count,
+                teacher=contract.teacher,
+                face_status=FaceStatus.FIXED,
+                campus=preferred,
+                campus_candidates=(preferred,),
+            )
+        )
+    student.contracts = rebuilt
+    return added
 
 
 def gate_contracts_to_assigned_teachers(student: Student) -> None:

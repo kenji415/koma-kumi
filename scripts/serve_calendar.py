@@ -6,7 +6,20 @@ import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from koma.adjust import apply_add, apply_change, apply_delete, apply_move, apply_swap, editor_may_change
+from datetime import date
+
+from koma.adjust import (
+    apply_add,
+    apply_change,
+    apply_delete,
+    apply_move,
+    apply_student_attend,
+    apply_swap,
+    apply_teacher_duty,
+    editor_may_change,
+    push_student_attend_google,
+    push_teacher_duty_google,
+)
 from koma.google_sheet import credentials_path, pull_survey_xlsx
 from koma.load_survey import load_survey
 from koma.plans import calendar_url, list_plans, save_plan_as, timetable_for_plan
@@ -14,6 +27,7 @@ from koma.ng_pairs import NgRules
 from koma.student_attrs import (
     apply_saved_attrs_to_survey,
     attrs_payload,
+    push_attrs_and_ng_to_google,
     save_student_attrs,
     survey_path,
     teacher_may_edit_attrs,
@@ -36,6 +50,33 @@ def reload_survey() -> None:
     survey = load_survey(survey_file)
 
 
+def _push_attrs_google_bg(student_name: str, values: dict, alone_teachers: list) -> None:
+    """属性保存の応答を待たせず Google へ反映する。"""
+    try:
+        note = push_attrs_and_ng_to_google(student_name, values, alone_teachers)
+        print(f"attrs google: {student_name}: {note}", flush=True)
+    except Exception as error:
+        print(f"attrs google failed: {student_name}: {error}", flush=True)
+
+
+def _push_duty_google_bg(teacher: str, day_text: str, period: int, code: int) -> None:
+    try:
+        day = date.fromisoformat(day_text)
+        note = push_teacher_duty_google(teacher, day, period, code)
+        print(f"duty google: {teacher} {day_text} {period}: {note}", flush=True)
+    except Exception as error:
+        print(f"duty google failed: {teacher}: {error}", flush=True)
+
+
+def _push_attend_google_bg(student: str, day_text: str, period: int, code: int) -> None:
+    try:
+        day = date.fromisoformat(day_text)
+        note = push_student_attend_google(student, day, period, code)
+        print(f"attend google: {student} {day_text} {period}: {note}", flush=True)
+    except Exception as error:
+        print(f"attend google failed: {student}: {error}", flush=True)
+
+
 def timetable_for(spec: dict) -> Path | None:
     return timetable_for_plan(root, spec.get("plan") or "")
 
@@ -55,7 +96,17 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        if path not in {"/move", "/swap", "/delete", "/change", "/add", "/save-as", "/attrs"}:
+        if path not in {
+            "/move",
+            "/swap",
+            "/delete",
+            "/change",
+            "/add",
+            "/save-as",
+            "/attrs",
+            "/duty",
+            "/attend",
+        }:
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", "0"))
@@ -70,15 +121,17 @@ class Handler(SimpleHTTPRequestHandler):
                     else:
                         try:
                             raw_attrs = spec.get("attrs") or {}
+                            student_name = spec.get("student") or ""
                             result = save_student_attrs(
                                 survey_file,
-                                spec.get("student") or "",
+                                student_name,
                                 raw_attrs,
                                 complete=bool(spec.get("complete")),
+                                sync_google=False,
                             )
                             apply_saved_attrs_to_survey(
                                 survey,
-                                spec.get("student") or "",
+                                student_name,
                                 raw_attrs,
                                 result.get("values") or {},
                                 result.get("aloneTeachers") or [],
@@ -87,8 +140,59 @@ class Handler(SimpleHTTPRequestHandler):
                             if getattr(survey, "ng", None) is not None:
                                 payload["ng"] = survey.ng.to_payload()
                             payload["google"] = result.get("google") or ""
+                            threading.Thread(
+                                target=_push_attrs_google_bg,
+                                args=(
+                                    student_name,
+                                    result.get("values") or {},
+                                    result.get("aloneTeachers") or [],
+                                ),
+                                daemon=True,
+                            ).start()
                         except ValueError as error:
                             payload["reason"] = str(error)
+                elif path == "/duty":
+                    reason = editor_may_change(survey, spec.get("editor"))
+                    if reason:
+                        payload["reason"] = reason
+                    else:
+                        target = timetable_for(spec) if spec.get("deleteLessons") else None
+                        if spec.get("deleteLessons") and target is None:
+                            payload["reason"] = "その案の時間割がありません"
+                        else:
+                            reason, duty = apply_teacher_duty(target, survey, survey_file, spec)
+                            payload["reason"] = reason
+                            if not reason:
+                                payload["duty"] = duty
+                                threading.Thread(
+                                    target=_push_duty_google_bg,
+                                    args=(
+                                        str(duty.get("teacher") or spec.get("teacher") or ""),
+                                        str(duty.get("day") or ""),
+                                        int(duty.get("period") or 0),
+                                        int(duty.get("code") or 0),
+                                    ),
+                                    daemon=True,
+                                ).start()
+                elif path == "/attend":
+                    reason = editor_may_change(survey, spec.get("editor"))
+                    if reason:
+                        payload["reason"] = reason
+                    else:
+                        reason, attend = apply_student_attend(survey, survey_file, spec)
+                        payload["reason"] = reason
+                        if not reason:
+                            payload["attend"] = attend
+                            threading.Thread(
+                                target=_push_attend_google_bg,
+                                args=(
+                                    str(attend.get("student") or spec.get("student") or ""),
+                                    str(attend.get("day") or ""),
+                                    int(attend.get("period") or 0),
+                                    int(attend.get("code") or 0),
+                                ),
+                                daemon=True,
+                            ).start()
                 else:
                     reason = editor_may_change(survey, spec.get("editor"))
                     if reason:

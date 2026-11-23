@@ -152,6 +152,82 @@ def has_chaperone(
     return False
 
 
+UNLOCK_MESSAGE = "鍵なし非常勤のため、同校舎に社員の在籍が必要です"
+
+
+def has_staff_presence(
+    entries: list[dict],
+    *,
+    campus: str,
+    day: date,
+    period: int,
+    employees: set[str],
+    skip=None,
+) -> bool:
+    """同校舎に社員／校長／管理が在籍（対面の幅 or 同時限OL）していれば真。"""
+    if not campus or not employees:
+        return False
+    by_teacher = face_teacher_periods(entries, day=day, campus=campus, skip=skip)
+    for name in employees:
+        present = expanded_presence(by_teacher.get(name, set()))
+        if period in present:
+            return True
+    iso = day.isoformat()
+    for row in entries:
+        if skip is not None and row is skip:
+            continue
+        if (row.get("mode") or "") != "オンライン":
+            continue
+        if (row.get("campus") or "") != campus:
+            continue
+        if row.get("date") != iso or int(row.get("period") or 0) != period:
+            continue
+        if (row.get("teacher") or "") in employees:
+            return True
+    return False
+
+
+def unlock_problem(
+    entries: list[dict],
+    lesson: dict,
+    day: date,
+    period: int,
+    employees: set[str],
+    *,
+    teachers: dict[str, Teacher] | None = None,
+) -> str:
+    """鍵なし講師の対面／OLで、社員在籍が無ければ理由文。"""
+    from koma.campuses import needs_staff_unlock
+
+    mode = lesson.get("mode") or ""
+    if mode not in {"対面", "オンライン"}:
+        return ""
+    teacher_name = lesson.get("teacher") or ""
+    campus = lesson.get("campus") or ""
+    teacher = (teachers or {}).get(teacher_name)
+    if not needs_staff_unlock(teacher, campus):
+        return ""
+    picture = []
+    for row in entries:
+        if row is lesson:
+            moved = dict(lesson)
+            moved["date"] = day.isoformat()
+            moved["period"] = period
+            picture.append(moved)
+        else:
+            picture.append(row)
+    if has_staff_presence(
+        picture,
+        campus=campus,
+        day=day,
+        period=period,
+        employees=employees,
+        skip=None,
+    ):
+        return ""
+    return UNLOCK_MESSAGE
+
+
 def alone_problem(
     entries: list[dict],
     lesson: dict,

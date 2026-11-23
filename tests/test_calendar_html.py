@@ -129,17 +129,47 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "commitCopy" in page
     assert "confirmReplaceMove" in page
     assert "confirmReplaceAdd" in page
+    assert "confirmReplaceCopy" in page
     assert "offerDisplaceOrReplace" in page
     assert "can-displace" in page
     assert "commitDisplace" in page
     assert "削除して移動しますか？" in page
     assert "削除して新規追加しますか？" in page
+    assert "削除してコピーしますか？" in page
+    assert "コピー中。緑枠は講師出勤可かつ生徒の空き希望" in page
+    assert "teacherWorksAt(state.name, day, period)" in page
+    assert 'state.tool === "copy"' in page
     assert "を削除しますか？" in page
     assert "can-delete" in page
     assert "canDeleteTarget" in page
     assert "addDraftLesson" in page
     assert "isStudentScheduleOpen" in page
     assert "student-open" in page
+    assert "studentsWhoCanUseSlot" in page
+    assert 'id="slot-candidates"' in page
+    assert "bindEmptySlotHint" in page
+    assert "commitSlotSuggestAdd" in page
+    assert "draftFromSlotSuggest" in page
+    assert "slot-hint-on" in page
+    assert "閉じは濃い灰、空きは白" in page
+    assert "ol-only" in page
+    assert "オンラインのみ可" in page
+    assert "studentSlotCode === 2" in page
+    assert "講師ページのフォーカス生徒はカード強調だけ" in page
+    assert "studentPhysicallyUnfinishable" in page
+    assert "studentPhysicallyUnfinishableAny" in page
+    assert "physically-short" in page
+    assert "isPartTimeTeacher(teacher)" in page
+    assert "非常勤で希望が合致せず組み切れない不足・注記は緑" in page
+    assert "(空き合致せず)" in page
+    assert "no-overlap-miss" in page
+    assert ".person.attr-pending .name { color: #c62828;" in page
+    assert ".person.physically-short .short-count" in page
+    assert ".person .short-count { color: #c62828;" in page
+    assert "非常勤と希望日時が合致せず組み切れません" in page
+    assert "slot-cand-impossible" in page
+    assert "canAddFromSlotSuggest" in page
+    assert "緑＝非常勤で空きが足りず組み切れない生徒" in page
     assert "allStudentNames" in page
     assert "person-campuses" in page
     assert "syncPersonNav" in page
@@ -149,12 +179,22 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "visibleStudents" in page
     assert "visibleTeachers" in page
     assert "campusColleagueTeachers" in page
+    assert "campusStudents" in page
+    assert "unlockCampusesOf" in page
+    assert "canSeeAllTeachers" in page
+    assert "canSeeAllStudents" in page
+    assert "管理職・スタッフは全員。校長・社員は鍵あけ校舎の範囲のみ" in page
     assert "勤務校舎" in page
     assert "outsideTeacherStudents" in page
     assert "outsideNominations" in page
     assert "outside-teacher" in page
     assert "teacher-outside" in page
+    assert "teacher-no-overlap" in page
+    assert "teacher-link" in page
+    assert "bindRequestTeacherOpen" in page
+    assert "appendRequestTeacherName" in page
     assert "isOutsideRequestTeacher" in page
+    assert "showTeacher(resolved, student" in page or 'showTeacher(resolved, student || "")' in page
     assert "studentHasTightAvailability" in page
     assert "tight-avail" in page
     assert "(空き少)" in page
@@ -164,11 +204,43 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "studentHasNoRequestCount" in page
     assert "request-miss" in page
     assert "(コマ入力もれ？)" in page
+    assert "studentSurveyPending" in page
+    assert "survey-miss" in page
+    assert "(アンケート未提出)" in page
     assert "studentAllowsShift" in page
     assert "allowShift" in page
     assert "short-count-soft" in page
     assert "studentsFromAssignedTeachers" in page
+    assert "studentsForPickedTeachers" in page
+    assert "teacher-pick" in page
+    assert "canPickTeachers" in page
+    assert "peopleShortTeachers" in page
+    assert "集団・少人数だけの受講は担当一覧に出さない" in page
+    assert "集団・少人数は個別申し込みの消化に数えない" in page
     assert "homeCampus" in page
+    assert "campusForAdd" in page
+    assert "campusForSlotAdd" in page
+    assert "rankCampusesForSlot" in page
+    assert "faceCampusFor" in page
+    assert "複数校舎OKなら置ける校舎を順に試し" in page
+    assert "FACE_CAMPUSES" in page
+    assert "travelClashReason" in page
+    assert "defaultAddTeacher" in page
+    assert "pickedTeachersForStudent" in page
+    assert "clearPickedTeachers" in page
+    assert 'id="clear-teacher-pick"' in page
+    assert "setPickedTeacher" in page
+    assert "1人だけ" in page
+    assert 'id="edit-duty"' in page
+    assert "commitDutyToggle" in page
+    assert "勤務on/off" in page
+    assert "/duty" in page
+    assert 'id="edit-attend"' in page
+    assert "commitAttendCycle" in page
+    assert "通塾on/off" in page
+    assert "/attend" in page
+    assert "nextAttendCode" in page
+    assert "syncAddCampusFromFields" in page
     assert "ADD_DRAFT_KEY" in page
     assert "studentCampuses" in page
     assert "/add" in page

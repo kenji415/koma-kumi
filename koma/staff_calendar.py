@@ -103,14 +103,19 @@ def solve_staff_calendar(
             off[teacher, day] = model.new_bool_var(f"off_{teacher_index}_{day.toordinal()}")
         blocked = group_days.get(teacher, set()) & course
         free_days = [day for day in days if day not in blocked]
-        # 集団で公休日が足りないときは、置ける日数までに落とす
-        needed = min(holiday_count, len(free_days))
+        forced = [
+            day
+            for day in designated_holidays.get(teacher, set())
+            if day in course and day not in blocked
+        ]
+        # 規定日数と指定公休の多い方。集団で空きが足りないときは置ける日数までに落とす
+        needed = min(max(holiday_count, len(forced)), len(free_days))
         model.add(sum(off[teacher, day] for day in days) == needed)
         for day in blocked:
             if (teacher, day) in off:
                 model.add(off[teacher, day] == 0)
-        for day in designated_holidays.get(teacher, set()):
-            if day in course and (teacher, day) in off and day not in blocked:
+        for day in forced:
+            if (teacher, day) in off:
                 model.add(off[teacher, day] == 1)
         weekdays = regular_weekdays.get(teacher, set())
         if weekdays:

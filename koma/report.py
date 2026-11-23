@@ -7,7 +7,7 @@ from pathlib import Path
 
 from koma.adjust import slot_facts
 from koma.calendar_html import closed_marks, group_kind_map, request_lines, write_calendar
-from koma.campuses import decide_online_campus
+from koma.campuses import decide_online_campus, resolve_ambiguous_face_campuses
 from koma.load_survey import load_survey
 from openpyxl import Workbook
 
@@ -20,6 +20,7 @@ from koma.solve import (
     feasible_slots,
     group_holds,
     horizon_between,
+    lesson_choice_key,
     solve,
 )
 from koma.spread import build_spread_profiles
@@ -92,6 +93,7 @@ def build_report(survey: Survey):
     lines.append("")
     lines.append("集団・少人数（すべてオンライン。この時間の講師に個別は置かない）")
     lines.append("  受講コマは連続上限・1日上限・連コマNGに数える。対面の個別と隣り合うときは間を1限空ける。")
+    lines.append("  校舎移動は隣コマ禁止（間に1限必要）。1日の移動は最大1回。往復や3校舎またぎは不可。極力移動しない。")
     if survey.group_sessions:
         for session in sorted(survey.group_sessions, key=lambda item: (item.slot.day, item.slot.period, item.teacher_name)):
             who = "、".join(session.students) or "受講者なし"
@@ -101,14 +103,20 @@ def build_report(survey: Survey):
             )
     else:
         lines.append("  読めた予定はありません")
+    resolve_notes = resolve_ambiguous_face_campuses(survey)
+    survey.warnings.extend(resolve_notes)
     lines.append("")
-    lines.append("確定校舎の非常勤を全期間で配置")
-    part_lines, part_result = _solve_section(survey)
-    lines.extend(part_lines)
-    lines.append("")
-    lines.append("常勤の公休と7連勤")
-    staff_lines, holidays, staff_placements = _staff_section(survey, part_result)
+    lines.append("常勤の公休と個別（先に置く）")
+    staff_lines, holidays, staff_placements = _staff_section(survey, None)
     lines.extend(staff_lines)
+    lines.append("")
+    lines.append("確定校舎の非常勤を全期間で配置（常勤在籍のあと）")
+    part_lines, part_result = _solve_section(survey, fixed_extra=list(staff_placements or []))
+    lines.extend(part_lines)
+    if resolve_notes:
+        lines.append("")
+        lines.append("対面校舎の自動確定")
+        lines.extend(f"  {note}" for note in resolve_notes)
     lines.append("")
     lines.append("時間割ファイル: out/時間割.xlsx")
     text = "\n".join(lines) + "\n"
@@ -132,7 +140,12 @@ def _blocked_slots(survey: Survey) -> dict[str, set[Slot]]:
     return blocked
 
 
-def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResult | None]:
+def _solve_section(
+    survey: Survey,
+    seed: int = 1,
+    *,
+    fixed_extra: list[Placement] | None = None,
+) -> tuple[list[str], SolveResult | None]:
     teachers = _eligible_teachers(survey)
     if not teachers:
         return ["  担当校舎と出勤希望が揃った非常勤がいないため、求解していません。"], None
@@ -142,6 +155,8 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
         return ["  日時列がありません。"], None
     students = {student.name: student for student in survey.students}
     blocked = _blocked_slots(survey)
+    # 常勤も含め、鍵制約・付き添いで参照できるようにする
+    by_teacher = {teacher.name: teacher for teacher in survey.teachers}
     lessons = []
     for teacher in teachers:
         contracts = [
@@ -149,8 +164,7 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
             for contract in contracts_for_teacher(survey, teacher.name)
             if (contract.mode == Mode.FACE and contract.face_status == FaceStatus.FIXED) or contract.mode == Mode.ONLINE
         ]
-        lessons.extend(expand_lessons(contracts, online_campus=decide_online_campus(teacher)))
-    by_teacher = {teacher.name: teacher for teacher in teachers}
+        lessons.extend(expand_lessons(contracts, allow_online_campus_choice=True))
     candidates: dict[str, list[Slot]] = {}
     for lesson in lessons:
         teacher = by_teacher[lesson.teacher]
@@ -164,7 +178,9 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
         )
     limits = {student.name: student.limits for student in survey.students}
     spread = build_spread_profiles(survey.students, survey.course.start, survey.course.end)
-    fixed: list[Placement] = group_holds(survey.group_sessions)
+    fixed: list[Placement] = list(group_holds(survey.group_sessions))
+    if fixed_extra:
+        fixed.extend(fixed_extra)
     placements: list[Placement] = []
     grouped: dict[str, list] = {}
     for lesson in lessons:
@@ -172,8 +188,20 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
     for teacher_name, own in sorted(grouped.items(), key=lambda item: len(item[1]), reverse=True):
         teacher = by_teacher[teacher_name]
         free_holes = 1 if teacher.max_wait_total is None else teacher.max_wait_total
-        for start in range(0, len(own), 36):
-            chunk = own[start : start + 36]
+        # 校舎候補の並列レッスンは同じチャンクに入れる
+        unique: list = []
+        seen_keys: set[str] = set()
+        for lesson in own:
+            key = lesson_choice_key(lesson.id)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique.append(lesson)
+        unique.sort(key=lambda lesson: len(candidates.get(lesson.id, [])))
+        for start in range(0, len(unique), 36):
+            base_chunk = unique[start : start + 36]
+            keys = {lesson_choice_key(lesson.id) for lesson in base_chunk}
+            chunk = [lesson for lesson in own if lesson_choice_key(lesson.id) in keys]
             placed = solve(
                 chunk,
                 {lesson.id: candidates[lesson.id] for lesson in chunk},
@@ -190,10 +218,18 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
             )
             placements.extend(placed.placements)
             fixed.extend(placed.placements)
-    placed_ids = {item.lesson.id for item in placements}
+    placed_keys = {lesson_choice_key(item.lesson.id) for item in placements}
+    unplaced = []
+    seen_unplaced: set[str] = set()
+    for lesson in lessons:
+        key = lesson_choice_key(lesson.id)
+        if key in placed_keys or key in seen_unplaced:
+            continue
+        seen_unplaced.add(key)
+        unplaced.append(lesson)
     result = SolveResult(
         placements=sorted(placements, key=lambda item: (item.slot.day, item.slot.period, item.lesson.student)),
-        unplaced=[lesson for lesson in lessons if lesson.id not in placed_ids],
+        unplaced=unplaced,
         status_name="FEASIBLE",
         placed_count=len(placements),
     )
@@ -207,7 +243,9 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
         f"  対象講師: {len(teachers)}人。社員・校長と、校舎または出勤希望が未入力の非常勤は入れていません。",
         f"  配置対象コマ: {len(lessons)}",
         f"  結果: {result.status_name} 配置 {result.placed_count} 未配置 {len(result.unplaced)}",
-        "  普段の実施校舎の一覧は未使用です。交差が1校舎の対面だけを置いています。",
+        "  対面は生徒と講師の校舎交差で決める。交差が複数なら空き・鍵・社員出向を見て1校舎に確定してから組む。",
+        "  オンラインは生徒の校舎制限を見ない。講師の出向校舎のどれかで実施し、対面で使う校舎があればそこを優先する。",
+        "  鍵なし（出向のみ）の非常勤は、同校舎に社員／校長／管理が在籍している時限だけ対面・OLを置く。",
         "  生徒属性の空欄はデフォルト行で埋め、各生徒の行に書いた値を優先します。",
         "  集団・少人数の受講は生徒の埋まりです。対面の個別とは1限空け、オンラインの個別とは空けません。",
         *[
@@ -233,7 +271,7 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
         "  必ず入れる日程は必須、出来れば入れる日程は弱い希望です。日付だけでよく、時限・科目・講師・対面かOL・校舎は決まっているものだけ書きます。複数は読点かカンマでつなぎます。",
         "  日程に 12/29 2コマ と書いたときは、その日に2コマ入れる希望として読みます（期間と同じ扱い）。",
         "  必ず入れる期間／出来れば入れる期間は、12/25-12/31 3コマ 算数 のように期間とコマ数を書きます。同一期間に複数条件も可。必須は必ず、出来ればは弱く寄せます。",
-        "  現状の担当講師は、算数:千葉　誠 対面 四谷校　国語:太田　陽光 対面 麻布十番校 のように書く。同じ科目を2人で持つときは 算数:A講師 対面 四谷校　B講師 対面 お茶の水校 のように続ける。組む講師はこの列（と複数担当）に書いた人だけ。アンケートだけの担当外指名は組まず、許可したら担当講師へ追記する。科目に1人ならOL希望も同じ講師で組む。",
+        "  現状の担当講師は、算数:千葉　誠 対面 四谷校　国語:太田　陽光 対面 麻布十番校 のように書く。同じ科目を2人で持つときは 算数:A講師 対面 四谷校　B講師 対面 お茶の水校 のように続ける。組む講師は基本この列（と複数担当）。普段やっていない科目でアンケートにだけ講師が書いてあるときは、その講師を自動許可し、同じ生徒の他科目でその講師が使う校舎があればそこに寄せる。科目に1人ならOL希望も同じ講師で組む。",
         "  コマ増減は 国語＋2,算数-1 や 各＋1 のように書く。プラスは希望コマを増やす。マイナスは減らしてもよい意向として読むが、組むときは極力減らさず希望コマを維持する。",
         "  同一科目複数担当割り当ては、コマ数の按分用。算数:吉岡3,江田6 や 国語:吉野 OL 2 森 対面 3 のように書く。合計が希望と違うときは比率で分け、片方の講師だけ書いてあるときは記入分を優先し残りをアンケートの講師へ回す。対面/OLを書いたときはそのコマを優先し、余りをアンケートの講師へ分ける。",
         "  講師は、充足が半分を超える社員だけ空き1コマから詰める。7コマの日の隙間は、生徒を週へ散らす点より重くする。それより少ない社員は空き5コマと6コマだけを見る。授業を1つ落とすよりは間が空いても置く。",
@@ -241,11 +279,12 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
         "  コマが半分以下の講師は、同じ科目が新たに隣り合わず、家庭の待機が増えないときだけ動かします。半分を超える社員は、家庭の空き上限の中で、長い日が減る方を優先します。",
         "  講師の固まりは、終わる時刻が8限に寄るように後ろへずらします。半分を超える社員は、長い日を減らしたあともう一度ずらします。その限が空いていない生徒は動かしません。",
         "  オンラインは校舎ごとの最大OL卓数を超えないように置きます。卓はオンライン講師1人で1つ、加えて対面の直前／直後に校舎でOLを受ける生徒も1卓使います。",
+        "  組順は常勤を先に置き、その在籍を前提に鍵なし非常勤を組む。",
         "  対面とオンラインの連続（校舎でのOL受講）は基本的に避けます。希望コマが多く空枠が少ない家庭（散らさない判定）は、やむを得ず連続してもよいとします。",
         "  前後倒しがありの生徒は、講習期間の前後に少し逃がせる前提で、競合時は最大3コマまで不足を許容し優先度を下げます（大量の未配置は避けます）。",
         "  期限科目の列はないので、期限は全科目にかけています。ほどほど以外は、同じ科目が隣になるのを今の時限の中で減らし、通う日は増やしません。ほどほどの余りは別の日へ散らし、散らせない分だけ同じ日に残します。連コマNGに書いた科目は禁止です。",
         "  同じ科目の連コマは弱く避け、できれば違う科目を隣に並べます。",
-        "  連続希望科目は 国語 四谷本部校,算数 四谷本部校 のように書く。校舎を省略して 算数,国語 でも可。連コマになるとき、書いた科目どうしが隣に並ぶ弱い希望です（校舎指定時はその校舎）。",
+        "  連続希望科目は 国語 四谷校,算数 四谷校 のように書く。校舎を省略して 算数,国語 でも可。連コマになるとき、書いた科目どうしが隣に並ぶ弱い希望です（校舎指定時はその校舎）。",
         f"  集団日程と重なった個別: {len(placed_on_block)}",
         "",
         "  講師ごと",
@@ -290,7 +329,11 @@ def _solve_section(survey: Survey, seed: int = 1) -> tuple[list[str], SolveResul
 
 
 def _full_time_teachers(survey: Survey) -> list[Teacher]:
-    return [teacher for teacher in survey.teachers if teacher.role in (Role.EMPLOYEE, Role.PRINCIPAL)]
+    return [
+        teacher
+        for teacher in survey.teachers
+        if teacher.role in (Role.EMPLOYEE, Role.PRINCIPAL, Role.MANAGER)
+    ]
 
 
 def _staff_section(survey: Survey, part_result: SolveResult | None) -> list[str]:
@@ -325,7 +368,7 @@ def _staff_section(survey: Survey, part_result: SolveResult | None) -> list[str]
             if (contract.mode == Mode.FACE and contract.face_status == FaceStatus.FIXED) or contract.mode == Mode.ONLINE
         ]
         lessons_by_teacher[teacher.name] = expand_lessons(
-            contracts, online_campus=decide_online_campus(teacher)
+            contracts, allow_online_campus_choice=True
         )
     lessons = [lesson for chunk in lessons_by_teacher.values() for lesson in chunk]
     open_availability = {slot: 1 for slot in horizon}
@@ -340,11 +383,11 @@ def _staff_section(survey: Survey, part_result: SolveResult | None) -> list[str]
         designated_holidays={teacher.name: set(teacher.designated_holidays) for teacher in teachers},
     )
     lines = [
-        "  社員と校長を常勤とする。非常勤には公休も7連勤制限も置いていない。",
+        "  社員・校長・管理を常勤とする。非常勤には公休も7連勤制限も置いていない。",
         f"  期間: {days[0].isoformat()} から {days[-1].isoformat()} の {len(days)} 日。",
         "  講師属性の通常公休は期間外の休みで、期間直前直後の曜日も連勤に数える。指定公休は期間内で固定する。",
         f"  公休: 1人ちょうど {survey.course.employee_holiday_count} 日。集団・少人数の日は公休にしない。",
-        "  最低6コマ在校はまだ入れていない。校舎は交差が1つの対面だけ。",
+        "  最低6コマ在校はまだ入れていない。対面校舎は交差の確定／自動確定後の校舎。OLは出向校舎から選ぶ。",
         f"  公休の結果: {holiday_result.status_name}",
     ]
     if holiday_result.status_name not in ("OPTIMAL", "FEASIBLE"):
@@ -478,6 +521,7 @@ def write_timetable(
     for session in survey.group_sessions:
         day = session.slot.day
         people = session.students or ("",)
+        campus = decide_online_campus(session.teacher) or ""
         for student_name in people:
             rows.append(
                 (
@@ -489,7 +533,7 @@ def write_timetable(
                     student_name,
                     session.title,
                     "オンライン",
-                    "",
+                    campus,
                 )
             )
     for teacher, days_off in holidays.items():

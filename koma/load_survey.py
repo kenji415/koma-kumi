@@ -9,7 +9,7 @@ from pathlib import Path
 
 import openpyxl
 
-from koma.campuses import campus_columns_from_headers, decide_face_campus
+from koma.campuses import campus_columns_from_headers, decide_face_campus, normalize_campus
 from koma.model import (
     CampusDuty,
     Contract,
@@ -184,7 +184,10 @@ def _load_online_desks(worksheet) -> dict[str, int]:
         raw = _cell(worksheet, header.row + 2, column)
         if name is None or str(name).strip() == "" or raw is None or str(raw).strip() == "":
             continue
-        limits[str(name).strip()] = int(raw)
+        campus = normalize_campus(str(name).strip())
+        if not campus:
+            continue
+        limits[campus] = int(raw)
     return limits
 
 
@@ -218,9 +221,12 @@ def _load_roster(worksheet, warnings: list[str]) -> tuple[list[Teacher], list[st
             warnings.append(f"{sheet} {row}行: 属性が未知です ({role_raw or '空欄'}): {name}")
             continue
         duties: dict[str, CampusDuty] = {}
-        for campus in campus_columns:
-            code = _as_int(_cell(worksheet, row, headers[campus]))
+        for raw_campus in campus_columns:
+            code = _as_int(_cell(worksheet, row, headers[raw_campus]))
             if code is None:
+                continue
+            campus = normalize_campus(raw_campus)
+            if not campus:
                 continue
             if code == 1:
                 duties[campus] = CampusDuty(campus, can_unlock=True)
@@ -246,7 +252,7 @@ def _load_roster(worksheet, warnings: list[str]) -> tuple[list[Teacher], list[st
 STAFF_LOGIN = LoginAccount(
     name="スタッフ",
     username="staff",
-    can_edit=False,
+    can_edit=True,
     password="staff",
     can_view_all=True,
     can_save_attrs=True,
@@ -254,7 +260,7 @@ STAFF_LOGIN = LoginAccount(
 
 
 def ensure_staff_login(logins: list[LoginAccount]) -> list[LoginAccount]:
-    """staff / staff のスタッフ枠を必ず用意する（コマ編集なし・全閲覧・属性保存可）。"""
+    """staff / staff のスタッフ枠を必ず用意する（コマ編集・全閲覧・属性保存可）。"""
     others = [account for account in logins if account.username != STAFF_LOGIN.username]
     return [*others, STAFF_LOGIN]
 
@@ -782,6 +788,7 @@ def _load_student_limits(
         from koma.count_deltas import apply_count_deltas
         from koma.current_teachers import (
             apply_current_teachers,
+            auto_approve_survey_teachers,
             gate_contracts_to_assigned_teachers,
             mark_outside_teacher_requests,
             resolve_assigned_teacher_names,
@@ -809,6 +816,12 @@ def _load_student_limits(
             if student is None:
                 continue
             apply_count_deltas(student, deltas, warnings, row=row)
+        # 按分・増減のあと、現状の担当の校舎／OL指定を契約へ再反映する
+        for name, (row, by_subject) in current_teachers.items():
+            student = _lookup_student(name)
+            if student is None:
+                continue
+            apply_current_teachers(student, by_subject, teachers, warnings, row=row)
         # 承認済み講師を確定し、担当に無い契約は組まない
         for student in students:
             merged: dict[str, list] = {}
@@ -826,6 +839,8 @@ def _load_student_limits(
                             CurrentTeacherAssign(subject, share.teacher_name, share.mode)
                         )
             student.assigned_teachers = resolve_assigned_teacher_names(merged, teachers) if merged else {}
+            # 現状の担当に無い科目でも、アンケート講師が決まっていれば自動許可
+            auto_approve_survey_teachers(student, teachers)
             gate_contracts_to_assigned_teachers(student)
 
 
@@ -1971,7 +1986,7 @@ def _parse_preferred_consecutive(value, row: int, warnings: list[str]) -> tuple[
         if subject is None:
             warnings.append(f"生徒属性 {row}行: 連続希望科目「{part}」は科目名として読んでいません")
             continue
-        campus = normalize_name(part[len(subject) :]).strip()
+        campus = normalize_campus(normalize_name(part[len(subject) :]).strip())
         if campus and not campus.endswith("校"):
             warnings.append(f"生徒属性 {row}行: 連続希望科目の校舎「{campus}」は校で終わらないので読んでいません")
             continue

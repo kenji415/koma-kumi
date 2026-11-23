@@ -129,3 +129,17 @@ def test_designated_holiday_yields_to_a_group_day():
     )
     assert result.status_name == "OPTIMAL"
     assert target not in result.holidays["常勤A"]
+
+
+def test_designated_holidays_can_exceed_the_default_count():
+    days = _days(date(2026, 7, 21), 14)
+    forced = {days[1], days[3], days[5], days[8]}
+    result = solve_staff_calendar(
+        days,
+        ["常勤A"],
+        holiday_count=2,
+        max_consecutive=6,
+        designated_holidays={"常勤A": forced},
+    )
+    assert result.status_name == "OPTIMAL"
+    assert set(result.holidays["常勤A"]) == forced

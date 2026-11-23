@@ -230,14 +230,14 @@ def test_login_sheet_marks_editors_and_passwords():
     ] == [
         ("海田 真凛", "umida", True, "matsuura"),
         ("清水 栄太", "shimizu", True, "shimizu"),
-        ("スタッフ", "staff", False, "staff"),
+        ("スタッフ", "staff", True, "staff"),
     ]
     named = [item for item in accounts if item.username != "staff"]
     assert all(item.can_view_all and item.can_save_attrs and item.can_edit for item in named)
     staff = next(item for item in accounts if item.username == "staff")
     assert staff.can_view_all is True
     assert staff.can_save_attrs is True
-    assert staff.can_edit is False
+    assert staff.can_edit is True
 
 
 def test_roster_loads_manager_role():

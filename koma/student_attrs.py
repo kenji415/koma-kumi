@@ -366,13 +366,27 @@ def save_student_attrs(
     raw: dict,
     *,
     complete: bool,
+    sync_google: bool = True,
 ) -> dict:
-    """ローカルxlsxへ書き、可能ならGoogleシートにも反映する。"""
+    """ローカルxlsxへ書き、可能ならGoogleシートにも反映する。
+
+    sync_google=False ならローカルだけ書き、呼び出し側で背面反映できる。
+    Google反映の失敗では全体を落とさない（画面上はローカル保存済みとして扱う）。
+    """
     values = normalize_attr_input({**raw, "complete": complete})
     upsert_student_attrs(survey_file, student_name, values)
     alone_teachers = _parse_teacher_list(values.get("二人きり対面NG"))
     sync_alone_ng_sheet(survey_file, student_name, alone_teachers)
-    google_note = push_attrs_and_ng_to_google(student_name, values, alone_teachers)
+    if not sync_google:
+        return {
+            "values": values,
+            "google": "ローカルへ保存しました（Googleシートへ反映中）",
+            "aloneTeachers": alone_teachers,
+        }
+    try:
+        google_note = push_attrs_and_ng_to_google(student_name, values, alone_teachers)
+    except Exception as error:
+        google_note = f"ローカルへ保存しました（Google反映に失敗: {error}）"
     return {"values": values, "google": google_note, "aloneTeachers": alone_teachers}
 
 

@@ -5,7 +5,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from koma.model import Lesson, Mode, Placement, Role, Slot, Student, StudentLimits, Teacher
+from koma.model import CampusDuty, Lesson, Mode, Placement, Role, Slot, Student, StudentLimits, Teacher
 from koma.ng_pairs import NgRules
 from koma.solve import solve
 from koma.spread import SpreadProfile
@@ -17,6 +17,18 @@ def _role(raw: str) -> Role:
         if item.value == text:
             return item
     return Role.PART_TIME
+
+
+def _duties_from_meta(meta: dict | None) -> dict[str, CampusDuty]:
+    duties: dict[str, CampusDuty] = {}
+    raw = meta or {}
+    for campus in raw.get("unlockCampuses") or []:
+        if campus:
+            duties[str(campus)] = CampusDuty(str(campus), can_unlock=True)
+    for campus in raw.get("noUnlockCampuses") or []:
+        if campus:
+            duties[str(campus)] = CampusDuty(str(campus), can_unlock=False)
+    return duties
 
 
 def main() -> None:
@@ -62,7 +74,7 @@ def main() -> None:
             name=name,
             family_name=name,
             role=_role((meta or {}).get("role")),
-            duties={},
+            duties=_duties_from_meta(meta),
             gender=str((meta or {}).get("gender") or ""),
         )
     students = {

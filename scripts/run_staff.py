@@ -13,7 +13,11 @@ out_path = os.path.join("out", "staff.txt")
 os.makedirs("out", exist_ok=True)
 survey = load_survey(path)
 days = course_days(survey.course.start, survey.course.end)
-teachers = [teacher for teacher in survey.teachers if teacher.role in (Role.EMPLOYEE, Role.PRINCIPAL)]
+teachers = [
+    teacher
+    for teacher in survey.teachers
+    if teacher.role in (Role.EMPLOYEE, Role.PRINCIPAL, Role.MANAGER)
+]
 blocked = _blocked_slots(survey)
 group_days = {teacher.name: {slot.day for slot in blocked.get(teacher.name, ())} for teacher in teachers}
 names = [teacher.name for teacher in teachers]
