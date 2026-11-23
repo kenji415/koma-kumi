@@ -255,15 +255,19 @@ def resolve_ambiguous_face_campuses(survey: Survey) -> list[str]:
                 continue
             teacher = contract.teacher
             overlap = _overlap_slot_count(student.availability, teacher, face=True)
-            scored: list[tuple[int, int, int, int, str]] = []
+            scored: list[tuple[int, int, int, int, int, str]] = []
             for campus in candidates:
                 unlock_bonus = 1 if teacher.duties.get(campus) and teacher.duties[campus].can_unlock else 0
                 staff_bonus = 1 if campus in staff_campuses else 0
                 cluster = teacher_fixed[(teacher.name, campus)]
-                # スロット概算は候補共通なので、鍵・社員出向・同一講師の既存校舎寄せで決める
-                scored.append((overlap, unlock_bonus, staff_bonus, cluster, campus))
-            scored.sort(key=lambda item: (-item[0], -item[1], -item[2], -item[3], item[4]))
-            chosen = scored[0][4]
+                # 両方OKなら四谷寄せ（拠点を厚くして移動を減らす）
+                hub_bonus = 1 if campus == "四谷校" else 0
+                # 空きは候補共通。四谷 → 鍵 → 社員出向 → 同一講師の既存校舎
+                scored.append((overlap, hub_bonus, unlock_bonus, staff_bonus, cluster, campus))
+            scored.sort(
+                key=lambda item: (-item[0], -item[1], -item[2], -item[3], -item[4], item[5])
+            )
+            chosen = scored[0][5]
             student.contracts[index] = replace(
                 contract,
                 face_status=FaceStatus.FIXED,
@@ -273,6 +277,6 @@ def resolve_ambiguous_face_campuses(survey: Survey) -> list[str]:
             teacher_fixed[(teacher.name, chosen)] += contract.count
             warnings.append(
                 f"生徒属性: {student.name} の{contract.subject}対面は候補"
-                f"{'・'.join(candidates)}のうち {chosen} に確定（空き・鍵・社員出向を優先）"
+                f"{'・'.join(candidates)}のうち {chosen} に確定（四谷寄せ・空き・鍵・社員出向を優先）"
             )
     return warnings

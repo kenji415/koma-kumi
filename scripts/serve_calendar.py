@@ -16,7 +16,9 @@ from koma.adjust import (
     apply_student_attend,
     apply_swap,
     apply_teacher_duty,
+    codes_payload,
     editor_may_change,
+    patch_calendar_availability,
     push_student_attend_google,
     push_teacher_duty_google,
 )
@@ -92,6 +94,10 @@ class Handler(SimpleHTTPRequestHandler):
             body = json.dumps({"studentAttrs": attrs_payload(survey)}, ensure_ascii=False).encode("utf-8")
             self._json(200, body)
             return
+        if path == "/codes":
+            body = json.dumps(codes_payload(survey), ensure_ascii=False).encode("utf-8")
+            self._json(200, body)
+            return
         super().do_GET()
 
     def do_POST(self):
@@ -164,6 +170,10 @@ class Handler(SimpleHTTPRequestHandler):
                             payload["reason"] = reason
                             if not reason:
                                 payload["duty"] = duty
+                                try:
+                                    patch_calendar_availability(root, survey)
+                                except Exception as error:
+                                    print(f"duty calendar patch failed: {error}", flush=True)
                                 threading.Thread(
                                     target=_push_duty_google_bg,
                                     args=(
@@ -183,6 +193,10 @@ class Handler(SimpleHTTPRequestHandler):
                         payload["reason"] = reason
                         if not reason:
                             payload["attend"] = attend
+                            try:
+                                patch_calendar_availability(root, survey)
+                            except Exception as error:
+                                print(f"attend calendar patch failed: {error}", flush=True)
                             threading.Thread(
                                 target=_push_attend_google_bg,
                                 args=(

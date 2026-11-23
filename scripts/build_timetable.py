@@ -25,8 +25,10 @@ from koma.solve import (
     employee_gap_settings,
     exclude_busy,
     expand_lessons,
+    fair_lesson_order_key,
     feasible_slots,
     group_holds,
+    lesson_choice_key,
     mix_adjacent_subjects,
     close_excess_gaps,
     pull_teacher_holes,
@@ -35,11 +37,15 @@ from koma.solve import (
     scatter_leftover_subjects,
     slide_teacher_blocks,
     slots_open_for,
+    student_placement_counts,
 )
 from koma.spread import build_spread_profiles
 from koma.staff_calendar import course_days, max_work_streak, solve_staff_calendar
 
 CHUNK = 36
+YOSHINO = "吉野 真治"
+YOSHINO_CHUNK = 72
+YOSHINO_CAMPUS_PACK_SCALE = 4.0
 out_dir = Path("out")
 out_dir.mkdir(exist_ok=True)
 timetable = out_dir / "時間割.xlsx"
@@ -88,6 +94,7 @@ def run_chunk(
     employees: list[str] | None = None,
     teacher_meta: dict | None = None,
     student_genders: dict | None = None,
+    campus_pack_scale: float = 1.0,
 ) -> tuple[str, list[Placement]] | None:
     if not lessons:
         return "", []
@@ -111,6 +118,7 @@ def run_chunk(
         "employees": employees or [],
         "teacher_meta": teacher_meta or {},
         "student_genders": student_genders or {},
+        "campus_pack_scale": campus_pack_scale,
     }
     job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     if result_path.exists():
@@ -165,6 +173,7 @@ def place_batch(
     employees: list[str] | None = None,
     teacher_meta: dict | None = None,
     student_genders: dict | None = None,
+    campus_pack_scale: float = 1.0,
 ) -> list[Placement]:
     placed: list[Placement] = []
     queue = [lessons]
@@ -188,6 +197,7 @@ def place_batch(
             employees=employees,
             teacher_meta=teacher_meta,
             student_genders=student_genders,
+            campus_pack_scale=campus_pack_scale,
         )
         if result is None or (result[0] == "UNKNOWN" and len(current) > 1):
             if len(current) == 1:
@@ -437,20 +447,37 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
             candidates[lesson.id] = list(
                 feasible_slots(lesson, student, available, work, blocked.get(teacher.name))
             )
-        # 対面を先に固定してからOLを寄せる（同日の実施校を揃えるため）
-        own.sort(
-            key=lambda lesson: (
-                0 if lesson.mode == Mode.FACE else 1,
-                len(candidates.get(lesson.id, [])),
-            )
-        )
-        log(f"solve {teacher.name} {demand}")
+        chunk_size = YOSHINO_CHUNK if teacher.name == YOSHINO else CHUNK
+        campus_pack_scale = YOSHINO_CAMPUS_PACK_SCALE if teacher.name == YOSHINO else 1.0
+        if teacher.name == YOSHINO:
+            log(f"solve {teacher.name} {demand} chunk={chunk_size} campus_pack_scale={campus_pack_scale}")
+        else:
+            log(f"solve {teacher.name} {demand}")
         placed_here: list[Placement] = []
         teacher_busy: set[Slot] = set()
-        for start in range(0, len(own), CHUNK):
+        remaining = list(own)
+        # 0コマの生徒を先に拾い、チャンクごとに再ソートする
+        while remaining:
+            placed_counts = student_placement_counts([*fixed_placements, *placed_here])
+            remaining.sort(
+                key=lambda lesson: fair_lesson_order_key(lesson, placed_counts, candidates)
+            )
+            keys: list[str] = []
+            seen_keys: set[str] = set()
+            for lesson in remaining:
+                key = lesson_choice_key(lesson.id)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                keys.append(key)
+                if len(keys) >= chunk_size:
+                    break
+            keyset = set(keys)
+            batch = [lesson for lesson in remaining if lesson_choice_key(lesson.id) in keyset]
+            remaining = [lesson for lesson in remaining if lesson_choice_key(lesson.id) not in keyset]
             placed_here.extend(
                 place_batch(
-                    own[start : start + CHUNK],
+                    batch,
                     candidates,
                     taken,
                     teacher_busy,
@@ -465,6 +492,7 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
                     employees=employee_list,
                     teacher_meta=teacher_meta,
                     student_genders=student_genders,
+                    campus_pack_scale=campus_pack_scale,
                 )
             )
             write_timetable(timetable, survey, None, holidays, staff_placements + placed_here)

@@ -101,6 +101,7 @@ def main() -> None:
         gap_free_holes=job.get("gap_free_holes", 1),
         gap_weight=job.get("gap_weight", 2),
         seed=job.get("seed", 1),
+        campus_pack_scale=float(job.get("campus_pack_scale") or 1.0),
     )
     payload = {
         "status": result.status_name,

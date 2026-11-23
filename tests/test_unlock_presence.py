@@ -79,6 +79,41 @@ def test_resolve_ambiguous_picks_unlockable_or_staff_campus():
     assert any("横浜校" in note for note in notes)
 
 
+def test_resolve_ambiguous_prefers_yotsuya_when_both_ok():
+    teacher = Teacher(
+        "吉野 真治",
+        "吉野",
+        Role.EMPLOYEE,
+        {
+            "四谷校": CampusDuty("四谷校", True),
+            "御茶ノ水校": CampusDuty("御茶ノ水校", True),
+        },
+        availability={Slot(date(2026, 7, 21), 1): 1},
+    )
+    student = Student(
+        "受験1",
+        1,
+        ("四谷校", "御茶ノ水校"),
+        {Slot(date(2026, 7, 21), 1): 1},
+        contracts=[
+            Contract(
+                "受験1",
+                "社会",
+                "吉野 真治",
+                Mode.FACE,
+                2,
+                teacher,
+                FaceStatus.AMBIGUOUS,
+                None,
+                ("四谷校", "御茶ノ水校"),
+            )
+        ],
+    )
+    survey = Survey(course=_course(), students=[student], teachers=[teacher])
+    resolve_ambiguous_face_campuses(survey)
+    assert student.contracts[0].campus == "四谷校"
+
+
 def test_expand_online_offers_all_work_campuses_without_student_filter():
     teacher = Teacher(
         "吉岡",
@@ -101,7 +136,7 @@ def test_expand_online_offers_all_work_campuses_without_student_filter():
     )
     lessons = expand_lessons([contract], allow_online_campus_choice=True)
     campuses = {lesson.campus for lesson in lessons}
-    assert campuses == {"四谷本部校", "横浜校"}
+    assert campuses == {"四谷校", "横浜校"}
     assert len({lesson_choice_key(lesson.id) for lesson in lessons}) == 1
 
 

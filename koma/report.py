@@ -17,11 +17,13 @@ from koma.solve import (
     collect_known_slots,
     contracts_for_teacher,
     expand_lessons,
+    fair_lesson_order_key,
     feasible_slots,
     group_holds,
     horizon_between,
     lesson_choice_key,
     solve,
+    student_placement_counts,
 )
 from koma.spread import build_spread_profiles
 
@@ -93,7 +95,11 @@ def build_report(survey: Survey):
     lines.append("")
     lines.append("集団・少人数（すべてオンライン。この時間の講師に個別は置かない）")
     lines.append("  受講コマは連続上限・1日上限・連コマNGに数える。対面の個別と隣り合うときは間を1限空ける。")
-    lines.append("  校舎移動は隣コマ禁止（間に1限必要）。1日の移動は最大1回。往復や3校舎またぎは不可。極力移動しない。")
+    lines.append(
+        "  校舎移動は隣コマ禁止（間に1限必要）。1日の移動は最大1回。往復や3校舎またぎは不可。"
+        "移動は大きく減点し、同じ日・同じ校舎にコマが重なるほど加点して校舎デーを厚くする。"
+        "同日の対面校と違う校でのOLも減点する。"
+    )
     if survey.group_sessions:
         for session in sorted(survey.group_sessions, key=lambda item: (item.slot.day, item.slot.period, item.teacher_name)):
             who = "、".join(session.students) or "受講者なし"
@@ -197,11 +203,23 @@ def _solve_section(
                 continue
             seen_keys.add(key)
             unique.append(lesson)
-        unique.sort(key=lambda lesson: len(candidates.get(lesson.id, [])))
-        for start in range(0, len(unique), 36):
-            base_chunk = unique[start : start + 36]
-            keys = {lesson_choice_key(lesson.id) for lesson in base_chunk}
-            chunk = [lesson for lesson in own if lesson_choice_key(lesson.id) in keys]
+        remaining = list(unique)
+        while remaining:
+            counts = student_placement_counts(fixed)
+            remaining.sort(key=lambda lesson: fair_lesson_order_key(lesson, counts, candidates))
+            keys: list[str] = []
+            seen: set[str] = set()
+            for lesson in remaining:
+                key = lesson_choice_key(lesson.id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                keys.append(key)
+                if len(keys) >= 36:
+                    break
+            keyset = set(keys)
+            remaining = [lesson for lesson in remaining if lesson_choice_key(lesson.id) not in keyset]
+            chunk = [lesson for lesson in own if lesson_choice_key(lesson.id) in keyset]
             placed = solve(
                 chunk,
                 {lesson.id: candidates[lesson.id] for lesson in chunk},
@@ -258,6 +276,7 @@ def _solve_section(
         f"固める: {sum(profile.pack for profile in spread.values())}人。",
         "  通塾頻度が空欄かほどほどなら、希望が期間の半分以下で通える日が足り、希望÷空枠が0.7以下の生徒は1日1コマにします。散らすと書いた生徒は同じです。固めると書いた生徒は、1日上限まで同じ日にまとめ、上限を超える分は別の日へ置きます。ほどほどの生徒は、別の科目と組めるところを先に使い、同じ科目が余ったら別の日へ1コマずつ散らします。散らせない分だけ同じ日に残します。",
         "  連続上限か1日上限が空欄の生徒は、まず2コマまでで置き、入りきらない分だけ増やします。数字がある生徒はその数を超えません。未記入のときの1日の目安は4コマで、4より大きい記入があればその数で組みます。",
+        "  同一科目は1日あたり最大2コマまで（対面とOLを合計）。3コマ以上同じ科目を同じ日に置きません。",
         "  空きコマ上限は対面同士の限界です。空欄なら対面のあいだは1コマまで。0は空きなし、最大は6です。対面とOL、またはOL同士のあいだは、上限と5の大きい方まで空けてよいとします。",
         "  コマ間自習は希望です。1 や 0-1・1-2 のように書きます。上限を超える希望は効きません。",
         "  通塾が散らすでコマ間自習が1なら、日を散らしつつ、同じ日に続くときは1コマ空ける希望です（同日に引き寄せません）。",

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 
+from koma.adjust import codes_payload, patch_calendar_availability
 from koma.model import CampusDuty, Role, Slot, Survey, Teacher, Course
 from koma.teacher_duty import (
     apply_duty_to_survey,
@@ -63,3 +64,37 @@ def test_apply_duty_to_survey_part_time_only():
     payload = duty_payload_for(survey, "広瀬 亜依")
     assert payload["codes"]["2025-12-24|1"] == 1
     assert "2025-12-24|1" not in payload["closed"]
+
+
+def test_patch_calendar_availability_rewrites_embedded_codes(tmp_path: Path):
+    course = Course(name="冬", start=date(2025, 12, 24), end=date(2026, 1, 5), employee_holiday_count=0)
+    part = Teacher(
+        name="長門 明",
+        family_name="長門",
+        role=Role.PART_TIME,
+        duties={"代々木校": CampusDuty("代々木校", True)},
+        availability={Slot(date(2025, 12, 26), 2): 1},
+    )
+    survey = Survey(course=course, teachers=[part], students=[], group_sessions=())
+    html = tmp_path / "カレンダー.html"
+    stale = {
+        "entries": [],
+        "codes": {"students": {}, "teachers": {"長門 明": {"2025-12-26|2": 0}}},
+        "closed": {"students": {}, "teachers": {"長門 明": ["2025-12-26|2"]}},
+    }
+    html.write_text(
+        '<script id="schedule" type="application/json">'
+        + __import__("json").dumps(stale, ensure_ascii=False)
+        + "</script>",
+        encoding="utf-8",
+    )
+    assert patch_calendar_availability(tmp_path, survey) == 1
+    payload = codes_payload(survey)
+    assert payload["codes"]["teachers"]["長門 明"]["2025-12-26|2"] == 1
+    embedded = __import__("json").loads(
+        __import__("re")
+        .search(r'<script[^>]*id="schedule"[^>]*>(.*?)</script>', html.read_text(encoding="utf-8"), __import__("re").S)
+        .group(1)
+    )
+    assert embedded["codes"]["teachers"]["長門 明"]["2025-12-26|2"] == 1
+    assert "2025-12-26|2" not in (embedded["closed"]["teachers"].get("長門 明") or [])

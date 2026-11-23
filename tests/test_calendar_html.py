@@ -62,6 +62,9 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "employeeHolidayCount" in page
     assert "compareTeacherList" in page
     assert "sortTeacherNames" in page
+    assert "teacherRosterRank" in page
+    assert "clearFocus" in page
+    assert "showTeacher(name)" in page
     assert "resolveTeacherName" in page
     assert "teacherRoleRank" in page
     assert "sharesCampusWith" in page
@@ -235,6 +238,8 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "commitDutyToggle" in page
     assert "勤務on/off" in page
     assert "/duty" in page
+    assert "/codes" in page
+    assert "refreshCodesFromServer" in page
     assert 'id="edit-attend"' in page
     assert "commitAttendCycle" in page
     assert "通塾on/off" in page

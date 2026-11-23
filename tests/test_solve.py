@@ -64,6 +64,21 @@ def test_one_teacher_cannot_take_two_lessons_at_once():
     assert len(result.unplaced) == 1
 
 
+def test_same_subject_at_most_two_per_day():
+    """同一科目は1日2コマまで。3枠あっても2まで。"""
+    day = date(2026, 7, 21)
+    slots = [Slot(day, 1), Slot(day, 2), Slot(day, 3)]
+    lessons = [
+        Lesson(f"A|算数|{index}", "生徒A", "講師", "算数", Mode.FACE, "四谷本部校")
+        for index in range(3)
+    ]
+    candidates = {lesson.id: slots for lesson in lessons}
+    result = solve(lessons, candidates, gap_weight=0)
+    assert result.placed_count == 2
+    assert all(item.lesson.subject == "算数" for item in result.placements)
+    assert {item.slot.period for item in result.placements} <= {1, 2, 3}
+
+
 def test_subject_cover_prefers_one_each_student_over_two_for_one():
     day = date(2026, 7, 21)
     slots = [Slot(day, 1), Slot(day, 2)]
@@ -91,6 +106,22 @@ def test_subject_cover_prefers_two_subjects_for_same_student():
     subjects = {item.lesson.subject for item in result.placements}
     assert result.placed_count == 2
     assert subjects == {"算数", "国語"}
+
+
+def test_student_cover_prefers_one_each_over_filling_one_student():
+    """枠が足りないとき、片方満杯より両生徒に1コマずつ。"""
+    day = date(2026, 7, 21)
+    slots = [Slot(day, 1), Slot(day, 2)]
+    rich = [
+        Lesson(f"A|算数|{index}", "生徒A", "講師", "算数", Mode.FACE, "四谷本部校")
+        for index in range(4)
+    ]
+    poor = Lesson("B|国語|0", "生徒B", "講師", "国語", Mode.FACE, "四谷本部校")
+    lessons = [*rich, poor]
+    result = solve(lessons, {lesson.id: slots for lesson in lessons}, gap_weight=0)
+    students = {item.lesson.student for item in result.placements}
+    assert result.placed_count == 2
+    assert students == {"生徒A", "生徒B"}
 
 
 def test_online_only_slot_rejects_face_and_accepts_online():

@@ -1654,20 +1654,18 @@ function resolveTeacherName(name) {
   const matched = all.find((item) => teacherNameMatches(item, name));
   return matched || name;
 }
+function teacherRosterRank(name) {
+  const list = ROSTER.teachers || [];
+  const exact = list.indexOf(name);
+  if (exact >= 0) return exact;
+  const fuzzy = list.findIndex((item) => teacherNameMatches(item, name));
+  return fuzzy >= 0 ? fuzzy : 100000 + compactName(name).charCodeAt(0);
+}
 function compareTeacherList(a, b, selfName) {
-  // 担当校舎の講師 → それ以外（校長→社員→非常勤）。自身は sortTeacherNames で先頭固定。
-  const self = resolveTeacherName(selfName);
-  const bucket = (name) => {
-    if (self && (name === self || teacherNameMatches(name, self))) return 0;
-    if (self && sharesCampusWith(self, name)) return 1;
-    return 2;
-  };
-  const leftBucket = bucket(a);
-  const rightBucket = bucket(b);
-  if (leftBucket !== rightBucket) return leftBucket - rightBucket;
-  const leftRole = teacherRoleRank(a);
-  const rightRole = teacherRoleRank(b);
-  if (leftRole !== rightRole) return leftRole - rightRole;
+  // 講師属性シートの行順。同順なら名前。
+  const left = teacherRosterRank(a);
+  const right = teacherRosterRank(b);
+  if (left !== right) return left - right;
   return compareName(a, b);
 }
 function sortTeacherNames(list, selfName) {
@@ -1860,16 +1858,22 @@ function allStudentNames() {
   return [...found];
 }
 function allTeacherNames() {
-  const found = new Set(teacherEntries.keys());
-  for (const name of ROSTER.teachers || []) {
-    if (name) found.add(name);
-  }
+  const found = [];
+  const seen = new Set();
+  const add = (name) => {
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    found.push(name);
+  };
+  // 講師属性の並びを先に入れる
+  for (const name of ROSTER.teachers || []) add(name);
+  for (const name of teacherEntries.keys()) add(name);
   for (const account of LOGINS) {
     if (!account || !account.name) continue;
     if (account.username === "staff") continue;
-    found.add(account.name);
+    add(account.name);
   }
-  return [...found];
+  return found;
 }
 function names() {
   if (isViewerOnly()) {
@@ -1886,24 +1890,29 @@ function names() {
   }
   const picked = studentsForPickedTeachers();
   const selfName = session && session.name ? session.name : "";
+  let list;
   if (!canSeeAllStudents()) {
-    let list = [...visibleStudents(selfName)];
+    list = [...visibleStudents(selfName)];
     if (picked) list = list.filter((name) => picked.has(name));
-    return list.sort(compareName);
+    list.sort(compareName);
+  } else if (picked) {
+    list = [...picked].sort(compareName);
+  } else if (!selfName) {
+    list = all.sort(compareName);
+  } else {
+    const mine = visibleStudents(selfName);
+    list = all.sort((a, b) => {
+      const aMine = mine.has(a) ? 0 : 1;
+      const bMine = mine.has(b) ? 0 : 1;
+      if (aMine !== bMine) return aMine - bMine;
+      return compareName(a, b);
+    });
   }
-  if (picked) {
-    return [...picked].sort(compareName);
+  // カード遷移などで開いた生徒は、講師フィルタ外でも一覧に残す（差し替え防止）
+  if (state.name && !list.includes(state.name) && all.includes(state.name)) {
+    list = [state.name, ...list];
   }
-  if (!selfName) {
-    return all.sort(compareName);
-  }
-  const mine = visibleStudents(selfName);
-  return all.sort((a, b) => {
-    const aMine = mine.has(a) ? 0 : 1;
-    const bMine = mine.has(b) ? 0 : 1;
-    if (aMine !== bMine) return aMine - bMine;
-    return compareName(a, b);
-  });
+  return list;
 }
 function isKnownTeacher(name) {
   if (!name) return false;
@@ -2220,12 +2229,17 @@ function renderPeople() {
       const check = document.createElement("input");
       check.type = "checkbox";
       check.className = "teacher-pick";
-      check.title = "生徒タブでこの講師の担当だけ表示（1人まで）";
+      check.title = "チェックでこの講師の予定へ移動。生徒タブでは担当だけ表示（1人まで）";
       check.checked = state.pickedTeachers.has(name);
       check.addEventListener("click", (event) => event.stopPropagation());
       check.addEventListener("change", (event) => {
         event.stopPropagation();
-        setPickedTeacher(check.checked ? name : "");
+        if (check.checked) {
+          setPickedTeacher(name);
+          showTeacher(name);
+          return;
+        }
+        setPickedTeacher("");
         renderPeople();
         renderBoard();
       });
@@ -2282,7 +2296,7 @@ function cardClass(row) {
   return "other";
 }
 
-function showStudent(name) {
+function showStudent(name, options) {
   if (!canOpenStudentPage(name)) {
     document.getElementById("move-note").textContent = "担当外の生徒ページは見れません";
     return;
@@ -2293,7 +2307,8 @@ function showStudent(name) {
   state.mode = "student";
   state.name = name;
   state.lastStudent = name;
-  state.focus = fromTeacher || "";
+  // 強調クリックからの遷移ではハイライトを外す。それ以外は直前の講師を残す。
+  state.focus = options && options.clearFocus ? "" : fromTeacher || "";
   keepEditAfterViewChange();
   renderPeople();
   renderBoard();
@@ -3733,7 +3748,7 @@ function fillCell(cell, items) {
           return;
         }
         if (state.focus === focusName) {
-          if (state.mode === "teacher") showStudent(focusName);
+          if (state.mode === "teacher") showStudent(focusName, { clearFocus: true });
           else showTeacher(focusName);
           return;
         }
@@ -4736,6 +4751,26 @@ function setEditTool(tool) {
   syncAddPanel();
   renderBoard();
 }
+function applyCodesPayload(payload) {
+  if (!payload || !payload.codes) return;
+  CODES.students = payload.codes.students || {};
+  CODES.teachers = payload.codes.teachers || {};
+  if (payload.closed) {
+    CLOSED.students = payload.closed.students || {};
+    CLOSED.teachers = payload.closed.teachers || {};
+  }
+}
+function refreshCodesFromServer() {
+  return fetch("/codes")
+    .then((response) => (response.ok ? response.json() : Promise.reject()))
+    .then((body) => {
+      applyCodesPayload(body);
+      rebuildMaps();
+      renderPeople();
+      renderBoard();
+    })
+    .catch(() => {});
+}
 function applyDutyPayload(duty) {
   if (!duty || !duty.teacher) return;
   const name = duty.teacher;
@@ -5556,6 +5591,7 @@ syncLoginUi();
 if (courseStart) {
   renderPeople();
   renderBoard();
+  refreshCodesFromServer();
 } else {
   document.getElementById("range").textContent = "表示できる授業がありません";
 }

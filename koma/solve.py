@@ -184,6 +184,8 @@ def _forbid_or_limit(model: cp_model.CpModel, variables: list, already: int, lim
 
 # 1日上限が未記入／緩和で外れたときのシステム目安
 ABSOLUTE_MAX_PER_DAY = 4
+# 生徒の同一科目は1日あたりこのコマ数まで（対面・OL合計、緩和でも外さない）
+SAME_SUBJECT_MAX_PER_DAY = 2
 
 
 def _cap_holds(value: int | None, hard: bool, relax: bool) -> int | None:
@@ -349,8 +351,6 @@ def _apply_student_limits(
     *,
     relax: bool = False,
 ) -> None:
-    if not limits:
-        return
     grouped: dict[str, list[tuple[cp_model.IntVar, Lesson, Slot]]] = {}
     for (lesson_id, slot), variable in chosen.items():
         lesson = lesson_by_id[lesson_id]
@@ -360,12 +360,39 @@ def _apply_student_limits(
         fixed_by_student.setdefault(placement.lesson.student, []).append(placement)
     extra = 0
     for name in set(grouped) | set(fixed_by_student):
-        rule = limits.get(name)
-        if rule is None:
-            continue
         items = grouped.get(name, [])
         held = fixed_by_student.get(name, [])
         days = {slot.day for _, _, slot in items} | {item.slot.day for item in held}
+        # 同一科目は1日2コマまで（limits未設定・relaxでも外さない）
+        subjects = {
+            lesson.subject
+            for _, lesson, _ in items
+            if lesson.subject and not lesson.group
+        } | {
+            item.lesson.subject
+            for item in held
+            if item.lesson.subject and not item.lesson.group
+        }
+        for day in days:
+            for subject in subjects:
+                if not subject:
+                    continue
+                variables = [
+                    variable
+                    for variable, lesson, slot in items
+                    if slot.day == day and lesson.subject == subject and not lesson.group
+                ]
+                already = sum(
+                    1
+                    for item in held
+                    if item.slot.day == day
+                    and item.lesson.subject == subject
+                    and not item.lesson.group
+                )
+                _forbid_or_limit(model, variables, already, SAME_SUBJECT_MAX_PER_DAY)
+        rule = limits.get(name) if limits else None
+        if rule is None:
+            continue
         daily_cap = _daily_cap(rule, relax)
         for day in days:
             variables = [variable for variable, _, slot in items if slot.day == day]
@@ -895,15 +922,20 @@ _SAME_SUBJECT_ADJ_PENALTY = 12
 _FACE_ONLINE_ADJ_PENALTY = 10
 # 校舎移動はロスなので大きく減点（ハードで隣コマ禁止・1日1回まで）
 # 1コマ追加(+100)より「その日に移動しない」を優先する
-_CAMPUS_MOVE_PENALTY = 180
+_CAMPUS_MOVE_PENALTY = 300
 # 同日に対面があるのに別校舎でOLする並びをさらに減点
-_OL_FACE_MISMATCH_PENALTY = 220
+_OL_FACE_MISMATCH_PENALTY = 300
+# 同じ講師（生徒）・同じ日・同じ校舎にコマが重なるほど加点（校舎デーを厚くする）
+# 3コマ同一校舎デーならペア3つ分。移動1回(300)より「寄せて埋める」を効かせる
+_CAMPUS_DAY_PACK_BONUS = 45
 _PREFERRED_CONSEC_BONUS = 15
 _MIX_DAY_BONUS = 3
 _STEADY_IN_RANGE_BONUS = 1
 _STEADY_CLUSTER_BONUS = 2
 # 要望科目に1コマも入らないのを避ける。追加1コマ(~100)より科目カバーを優先する。
 _SUBJECT_COVER_BONUS = 5000
+# 生徒に1コマも入らないのをさらに強く避ける（他生徒を満杯にするより先に配る）
+_STUDENT_COVER_BONUS = 20000
 # 前後倒しあり: 通常コマは100、末尾最大3コマは低重み（競合時に譲る）
 _PLACE_BASE = 100
 _SHIFT_SLACK = 3
@@ -1025,6 +1057,62 @@ def _subject_cover_soft_terms(
         model.add(total == 0).only_enforce_if(covered.Not())
         terms.append(covered * _SUBJECT_COVER_BONUS)
     return terms
+
+
+def _student_cover_soft_terms(
+    model: cp_model.CpModel,
+    chosen: dict[tuple[str, Slot], cp_model.IntVar],
+    lesson_by_id: dict[str, Lesson],
+    fixed: list[Placement],
+) -> list:
+    """生徒に1コマも入らないのを避ける。他生徒を満杯にするより先に配る。"""
+    already = {
+        item.lesson.student
+        for item in fixed
+        if item.lesson.student and not item.lesson.group
+    }
+    by_student: dict[str, list[cp_model.IntVar]] = {}
+    for (lesson_id, _slot), variable in chosen.items():
+        lesson = lesson_by_id[lesson_id]
+        if lesson.group or not lesson.student:
+            continue
+        by_student.setdefault(lesson.student, []).append(variable)
+    terms = []
+    extra = 0
+    for student, variables in by_student.items():
+        if student in already:
+            continue
+        covered = model.new_bool_var(f"stucover{extra}")
+        extra += 1
+        total = sum(variables)
+        model.add(total >= 1).only_enforce_if(covered)
+        model.add(total == 0).only_enforce_if(covered.Not())
+        terms.append(covered * _STUDENT_COVER_BONUS)
+    return terms
+
+
+def student_placement_counts(placements: list[Placement]) -> Counter:
+    """個別コマの生徒別配置数。"""
+    counts: Counter[str] = Counter()
+    for item in placements:
+        if item.lesson.group or not item.lesson.student:
+            continue
+        counts[item.lesson.student] += 1
+    return counts
+
+
+def fair_lesson_order_key(
+    lesson: Lesson,
+    placed_counts: Counter[str],
+    candidates: dict[str, list[Slot]],
+) -> tuple:
+    """未配置・少配置の生徒を先に、対面を先に、候補が少ない順。"""
+    return (
+        placed_counts.get(lesson.student, 0),
+        0 if lesson.mode == Mode.FACE else 1,
+        len(candidates.get(lesson.id, [])),
+        lesson.id,
+    )
 
 
 def _same_subject_adjacent_soft_terms(
@@ -1612,6 +1700,17 @@ def _caps_ok(
     after: list[tuple[Lesson, int]],
     rule: StudentLimits | None,
 ) -> bool:
+    before_by_subject: dict[str, int] = {}
+    after_by_subject: dict[str, int] = {}
+    for lesson, _period in before:
+        if lesson.subject and not lesson.group:
+            before_by_subject[lesson.subject] = before_by_subject.get(lesson.subject, 0) + 1
+    for lesson, _period in after:
+        if lesson.subject and not lesson.group:
+            after_by_subject[lesson.subject] = after_by_subject.get(lesson.subject, 0) + 1
+    for subject, count in after_by_subject.items():
+        if count > SAME_SUBJECT_MAX_PER_DAY and count > before_by_subject.get(subject, 0):
+            return False
     if rule is None:
         return True
     before_periods = {period for _lesson, period in before}
@@ -2179,8 +2278,14 @@ def _apply_campus_travel(
     chosen: dict[tuple[str, Slot], cp_model.IntVar],
     lesson_by_id: dict[str, Lesson],
     fixed: list[Placement],
+    *,
+    campus_pack_scale: float = 1.0,
 ) -> list:
-    """校舎移動は隣コマ禁止、1日1回まで。移動は弱く減点する。"""
+    """校舎移動は隣コマ禁止、1日1回まで。移動を強く減点し、同校舎デーを厚くする。"""
+    scale = max(1.0, float(campus_pack_scale))
+    move_penalty = int(round(_CAMPUS_MOVE_PENALTY * scale))
+    pack_bonus = int(round(_CAMPUS_DAY_PACK_BONUS * scale))
+    mismatch_penalty = int(round(_OL_FACE_MISMATCH_PENALTY * scale))
     rows = _campus_presence_rows(chosen, lesson_by_id, fixed)
     soft: list = []
     index = 0
@@ -2193,9 +2298,52 @@ def _apply_campus_travel(
             name_prefix=f"mv{index}_",
         )
         if moved is not None:
-            soft.append(moved * -_CAMPUS_MOVE_PENALTY)
-    soft.extend(_ol_face_mismatch_soft_terms(model, chosen, lesson_by_id, fixed))
+            soft.append(moved * -move_penalty)
+    soft.extend(
+        _ol_face_mismatch_soft_terms(
+            model, chosen, lesson_by_id, fixed, mismatch_penalty=mismatch_penalty
+        )
+    )
+    soft.extend(_campus_day_pack_soft_terms(model, rows, pack_bonus=pack_bonus))
     return soft
+
+
+def _campus_day_pack_soft_terms(
+    model: cp_model.CpModel,
+    rows: dict[tuple[str, date], dict[int, list[tuple[cp_model.IntVar | None, str]]]],
+    *,
+    pack_bonus: int = _CAMPUS_DAY_PACK_BONUS,
+) -> list:
+    """同じ人・同じ日・同じ校舎のコマ同士が同時に入るほど加点する。"""
+    buckets: dict[tuple[str, date, str], list[cp_model.IntVar | None]] = {}
+    for (person, day), by_period in rows.items():
+        for items in by_period.values():
+            for variable, campus in items:
+                if not campus:
+                    continue
+                buckets.setdefault((person, day, campus), []).append(variable)
+
+    terms: list = []
+    extra = 0
+    for entries in buckets.values():
+        if len(entries) < 2:
+            continue
+        for left_i, left in enumerate(entries):
+            for right in entries[left_i + 1 :]:
+                if left is None and right is None:
+                    continue
+                extra += 1
+                if left is None and right is not None:
+                    terms.append(right * pack_bonus)
+                    continue
+                if right is None and left is not None:
+                    terms.append(left * pack_bonus)
+                    continue
+                both = model.new_bool_var(f"cpack{extra}")
+                model.add_bool_and([left, right]).only_enforce_if(both)
+                model.add_bool_or([left.Not(), right.Not()]).only_enforce_if(both.Not())
+                terms.append(both * pack_bonus)
+    return terms
 
 
 def _ol_face_mismatch_soft_terms(
@@ -2203,6 +2351,8 @@ def _ol_face_mismatch_soft_terms(
     chosen: dict[tuple[str, Slot], cp_model.IntVar],
     lesson_by_id: dict[str, Lesson],
     fixed: list[Placement],
+    *,
+    mismatch_penalty: int = _OL_FACE_MISMATCH_PENALTY,
 ) -> list:
     """同日の対面校舎と違う実施校でOLする組み合わせを減点する。"""
     face: dict[tuple[str, date, str], list] = {}
@@ -2262,7 +2412,7 @@ def _ol_face_mismatch_soft_terms(
                         else:
                             model.add_bool_and([face_var, ol_var]).only_enforce_if(both)
                             model.add_bool_or([face_var.Not(), ol_var.Not()]).only_enforce_if(both.Not())
-                        terms.append(both * -_OL_FACE_MISMATCH_PENALTY)
+                        terms.append(both * -mismatch_penalty)
     return terms
 
 
@@ -2589,6 +2739,7 @@ def solve(
     relax: bool = False,
     gap_free_holes: int = 1,
     gap_weight: int = _GAP_PENALTY,
+    campus_pack_scale: float = 1.0,
 ) -> SolveResult:
     model = cp_model.CpModel()
     chosen: dict[tuple[str, Slot], cp_model.IntVar] = {}
@@ -2636,7 +2787,13 @@ def solve(
     _apply_unlock_presence(model, chosen, lesson_by_id, fixed_list, teacher_of)
     _apply_online_campus_mutex(model, chosen, lesson_by_id)
     _apply_online_desks(model, chosen, lesson_by_id, fixed_list, online_desks or {})
-    campus_move_soft = _apply_campus_travel(model, chosen, lesson_by_id, fixed_list)
+    campus_move_soft = _apply_campus_travel(
+        model,
+        chosen,
+        lesson_by_id,
+        fixed_list,
+        campus_pack_scale=campus_pack_scale,
+    )
     if not relax:
         _enforce_scatter(model, chosen, lesson_by_id, spread or {}, fixed_list)
 
@@ -2647,6 +2804,9 @@ def solve(
             _placement_soft_terms(model, chosen, lesson_by_id, rule_of, teacher_of)
         )
         objective.extend(_apply_spread(model, chosen, lesson_by_id, spread or {}, fixed_list))
+        objective.extend(
+            _student_cover_soft_terms(model, chosen, lesson_by_id, fixed_list)
+        )
         objective.extend(
             _subject_cover_soft_terms(model, chosen, lesson_by_id, fixed_list)
         )
@@ -2746,6 +2906,7 @@ def solve(
                 relax=True,
                 gap_free_holes=gap_free_holes,
                 gap_weight=gap_weight,
+                campus_pack_scale=campus_pack_scale,
             )
             placements = sorted(
                 [*placements, *second.placements],
@@ -3141,8 +3302,17 @@ def _surplus_decreases(
         return False
     if len(overrides) == 1:
         index, slot = next(iter(overrides.items()))
+        if not _adjacent_campus_ok(current, index, slot):
+            return False
         return _desk_move_ok(current, index, slot, desks)
     first, second = list(overrides)
+    trial = list(current)
+    trial[first] = Placement(current[first].lesson, overrides[first])
+    trial[second] = Placement(current[second].lesson, overrides[second])
+    if not _adjacent_campus_ok(trial, first, overrides[first]):
+        return False
+    if not _adjacent_campus_ok(trial, second, overrides[second]):
+        return False
     return _desk_swap_ok(current, first, second, overrides[first], overrides[second], desks)
 
 
@@ -3832,7 +4002,11 @@ def refill_unplaced_lessons(
             unique: list[Lesson] = []
             seen: set[str] = set()
             cand = candidates_for(leftovers)
-            for lesson in sorted(leftovers, key=lambda item: len(cand.get(item.id, []))):
+            placed_counts = student_placement_counts(fixed)
+            for lesson in sorted(
+                leftovers,
+                key=lambda item: fair_lesson_order_key(item, placed_counts, cand),
+            ):
                 key = lesson_choice_key(lesson.id)
                 if key in seen:
                     continue

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import date, datetime
 from pathlib import Path
 
 from openpyxl import load_workbook
 
-from koma.calendar_html import read_timetable, student_group_requests
+from koma.calendar_html import closed_marks, read_timetable, student_group_requests
 from koma.desks import ol_desk_problem
 from koma.model import Mode, Role, Student, Survey, Teacher
 from koma.ng_pairs import NgRules, alone_problem, employee_names, meet_problem, unlock_problem
@@ -15,6 +17,48 @@ from koma.student_attrs import attrs_payload
 
 _WEEKDAYS = "月火水木金土日"
 _MOVABLE = {"非常勤個別", "常勤個別"}
+
+
+def codes_payload(survey: Survey) -> dict:
+    """画面の CODES / CLOSED をサーバー側の最新アンケートから返す。"""
+    facts = slot_facts(survey)
+    return {
+        "codes": {
+            "students": facts.get("students") or {},
+            "teachers": facts.get("teachers") or {},
+        },
+        "closed": closed_marks(survey),
+    }
+
+
+def patch_calendar_availability(root: Path, survey: Survey) -> int:
+    """カレンダーHTMLに埋め込まれた出勤・通塾コードを最新のアンケートに合わせる。"""
+    payload = codes_payload(survey)
+    codes = payload["codes"]
+    closed = payload["closed"]
+    updated = 0
+    for path in root.rglob("カレンダー.html"):
+        text = path.read_text(encoding="utf-8")
+        match = re.search(
+            r'(<script[^>]*id="schedule"[^>]*>)(.*?)(</script>)',
+            text,
+            re.S,
+        )
+        if match is None:
+            continue
+        try:
+            data = json.loads(match.group(2))
+        except json.JSONDecodeError:
+            continue
+        data["codes"] = codes
+        data["closed"] = closed
+        encoded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+        path.write_text(
+            text[: match.start(2)] + encoded + text[match.end(2) :],
+            encoding="utf-8",
+        )
+        updated += 1
+    return updated
 
 
 def slot_facts(survey: Survey) -> dict:
@@ -64,7 +108,10 @@ def slot_facts(survey: Survey) -> dict:
         "desks": dict(survey.course.online_desk_limits),
         "campuses": sorted(campuses),
         "roster": {
-            "teachers": sorted(teacher.name for teacher in survey.teachers),
+            # 講師は講師属性シートの行順を保つ（五十音ソートしない）
+            "teachers": list(
+                dict.fromkeys(teacher.name for teacher in survey.teachers if teacher.name)
+            ),
             "students": sorted(student.name for student in survey.students),
             "teacherKinds": teacher_kinds,
             "studentCampuses": {
