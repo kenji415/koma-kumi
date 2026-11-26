@@ -24,6 +24,7 @@ from koma.adjust import (
 )
 from koma.google_sheet import credentials_path, pull_survey_xlsx
 from koma.load_survey import load_survey
+from koma.locks import load_locks, locks_path, normalize_locks, save_locks
 from koma.plans import calendar_url, list_plans, save_plan_as, timetable_for_plan
 from koma.ng_pairs import NgRules
 from koma.student_attrs import (
@@ -98,6 +99,14 @@ class Handler(SimpleHTTPRequestHandler):
             body = json.dumps(codes_payload(survey), ensure_ascii=False).encode("utf-8")
             self._json(200, body)
             return
+        if path == "/locks":
+            from urllib.parse import parse_qs, urlparse
+
+            query = parse_qs(urlparse(self.path).query)
+            plan = (query.get("plan") or [""])[0]
+            body = json.dumps(load_locks(locks_path(root, plan)), ensure_ascii=False).encode("utf-8")
+            self._json(200, body)
+            return
         super().do_GET()
 
     def do_POST(self):
@@ -112,6 +121,7 @@ class Handler(SimpleHTTPRequestHandler):
             "/attrs",
             "/duty",
             "/attend",
+            "/locks",
         }:
             self.send_error(404)
             return
@@ -120,7 +130,11 @@ class Handler(SimpleHTTPRequestHandler):
         payload: dict = {"reason": ""}
         try:
             with file_lock:
-                if path == "/attrs":
+                if path == "/locks":
+                    plan = str(spec.get("plan") or "")
+                    saved = save_locks(locks_path(root, plan), normalize_locks(spec))
+                    payload["locks"] = saved
+                elif path == "/attrs":
                     reason = teacher_may_edit_attrs(survey, spec.get("editor"), spec.get("student") or "")
                     if reason:
                         payload["reason"] = reason

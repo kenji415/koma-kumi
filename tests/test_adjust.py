@@ -87,6 +87,37 @@ def test_teacher_clash_campus_gap_and_desk_cap():
     assert full == "OL卓が埋まっています"
 
 
+def test_online_add_ignores_student_face_campus_travel():
+    """OL実施校は講師卓なので、生徒の隣の対面が別校舎でも移動不足にしない。"""
+    online = _lesson(
+        mode="オンライン",
+        campus="横浜校",
+        period=1,
+        teacher="講師B",
+        student="生徒A",
+    )
+    face = _lesson(
+        period=4,
+        campus="麻布十番校",
+        subject="算数",
+        teacher="講師C",
+        student="生徒A",
+    )
+    codes = {"生徒A": {f"2026-07-21|{period}": 1 for period in range(1, 9)}}
+    assert (
+        move_problem(
+            [online, face],
+            online,
+            date(2026, 7, 21),
+            5,
+            student_codes=codes,
+            teacher_codes={},
+            desks={"横浜校": 2},
+        )
+        == ""
+    )
+
+
 def test_desk_cap_counts_student_staying_with_adjacent_face():
     """対面の隣でOLを受ける生徒も卓を使うので、講師1人分の上限では置けない。"""
     online = _lesson(mode="オンライン", period=1)
@@ -148,6 +179,13 @@ def test_apply_move_rewrites_the_slot_without_checking_daily_caps(tmp_path):
     sheet.append(("常勤個別", "講師A", date(2026, 7, 21), "火", 2, "生徒A", "算数", "対面", "四谷本部校"))
     path = tmp_path / "時間割.xlsx"
     book.save(path)
+    calendar = tmp_path / "カレンダー.html"
+    calendar.write_text(
+        '<script id="schedule" type="application/json">'
+        '{"entries":[{"kind":"常勤個別","teacher":"講師A","student":"生徒A","subject":"算数","mode":"対面","campus":"四谷本部校","date":"2026-07-21","period":2}]}'
+        "</script>",
+        encoding="utf-8",
+    )
     survey = Survey(
         course=Course("夏期", date(2026, 7, 21), date(2026, 8, 31), 6),
         students=[Student("生徒A", 1, (), {})],
@@ -165,10 +203,99 @@ def test_apply_move_rewrites_the_slot_without_checking_daily_caps(tmp_path):
     }
     assert apply_move(path, survey, spec) == ""
     from openpyxl import load_workbook
+    import json
+    import re
 
     saved = load_workbook(path).active
     periods = [saved.cell(row, 5).value for row in (2, 3)]
     assert sorted(int(period) for period in periods) == [1, 4]
+    payload = json.loads(re.search(r"<script[^>]*id=\"schedule\"[^>]*>(.*?)</script>", calendar.read_text(encoding="utf-8"), re.S).group(1))
+    moved = [row for row in payload["entries"] if row["student"] == "生徒A" and row["period"] == 4]
+    assert moved
+
+
+def test_apply_move_holiday_changes_day(tmp_path):
+    """公休は授業のない別日へ日付だけ移せる。"""
+    from openpyxl import load_workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(("区分", "講師", "日付", "曜日", "時限", "生徒", "科目", "形態", "校舎"))
+    sheet.append(("公休", "講師A", date(2026, 7, 21), "火", None, None, None, None, None))
+    sheet.append(("常勤個別", "講師A", date(2026, 7, 22), "水", 1, "生徒A", "算数", "対面", "四谷校"))
+    path = tmp_path / "時間割.xlsx"
+    book.save(path)
+    calendar = tmp_path / "カレンダー.html"
+    calendar.write_text(
+        '<script id="schedule" type="application/json">{"entries":[]}</script>',
+        encoding="utf-8",
+    )
+    survey = Survey(
+        course=Course("夏期", date(2026, 7, 21), date(2026, 8, 31), 6),
+        students=[Student("生徒A", 1, (), {})],
+        teachers=[Teacher("講師A", "講師", Role.EMPLOYEE, {})],
+    )
+    blocked = {
+        "kind": "公休",
+        "teacher": "講師A",
+        "from": {"date": "2026-07-21", "period": 0},
+        "to": {"date": "2026-07-22", "period": 0},
+    }
+    assert "授業" in apply_move(path, survey, blocked)
+    ok = {
+        "kind": "公休",
+        "teacher": "講師A",
+        "from": {"date": "2026-07-21", "period": 0},
+        "to": {"date": "2026-07-23", "period": 0},
+    }
+    assert apply_move(path, survey, ok) == ""
+    saved = load_workbook(path).active
+    assert saved.cell(2, 1).value == "公休"
+    moved = saved.cell(2, 3).value
+    assert (moved.date() if hasattr(moved, "date") else moved) == date(2026, 7, 23)
+
+
+def test_apply_move_online_can_remap_campus_next_to_other_campus(tmp_path):
+    """OL移動は隣コマの校舎へ寄せて保存できる（御茶ノ水OL→横浜隣など）。"""
+    from openpyxl import load_workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(("区分", "講師", "日付", "曜日", "時限", "生徒", "科目", "形態", "校舎"))
+    sheet.append(("常勤個別", "講師A", date(2026, 7, 21), "火", 2, "生徒B", "国語", "オンライン", "横浜校"))
+    sheet.append(("常勤個別", "講師A", date(2026, 7, 21), "火", 5, "生徒A", "算数", "オンライン", "御茶ノ水校"))
+    path = tmp_path / "時間割.xlsx"
+    book.save(path)
+    calendar = tmp_path / "カレンダー.html"
+    calendar.write_text(
+        '<script id="schedule" type="application/json">{"entries":[]}</script>',
+        encoding="utf-8",
+    )
+    survey = Survey(
+        course=Course("夏期", date(2026, 7, 21), date(2026, 8, 31), 6),
+        students=[Student("生徒A", 1, (), {}), Student("生徒B", 2, (), {})],
+        teachers=[Teacher("講師A", "講師", Role.EMPLOYEE, {})],
+    )
+    for student in survey.students:
+        student.availability = {Slot(date(2026, 7, 21), period): 1 for period in range(1, 9)}
+    spec = {
+        "kind": "常勤個別",
+        "teacher": "講師A",
+        "student": "生徒A",
+        "subject": "算数",
+        "mode": "オンライン",
+        "campus": "横浜校",
+        "from": {"date": "2026-07-21", "period": 5},
+        "to": {"date": "2026-07-21", "period": 3},
+    }
+    assert apply_move(path, survey, spec) == ""
+    saved = load_workbook(path).active
+    rows = {
+        (saved.cell(row, 6).value, int(saved.cell(row, 5).value)): saved.cell(row, 9).value
+        for row in range(2, saved.max_row + 1)
+    }
+    assert rows[("生徒A", 3)] == "横浜校"
+    assert rows[("生徒B", 2)] == "横浜校"
 
 
 def _survey():
@@ -289,7 +416,7 @@ def test_apply_change_rewrites_subject_mode_and_campus(tmp_path):
     saved = load_workbook(path).active
     assert saved.cell(2, 7).value == "英語"
     assert saved.cell(2, 8).value == "オンライン"
-    assert saved.cell(2, 9).value == "四谷本部校"
+    assert saved.cell(2, 9).value == "四谷校"
 
 
 def test_delete_removes_one_individual_lesson(tmp_path):

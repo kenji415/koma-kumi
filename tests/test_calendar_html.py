@@ -63,6 +63,9 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "compareTeacherList" in page
     assert "sortTeacherNames" in page
     assert "teacherRosterRank" in page
+    assert "teacherPrimaryCampus" in page
+    assert "campusListRank" in page
+    assert "校舎ごと → その中で社員（校長・管理含む）→非常勤" in page
     assert "clearFocus" in page
     assert "showTeacher(name)" in page
     assert "resolveTeacherName" in page
@@ -91,6 +94,10 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert 'id="lock-lesson"' in page
     assert 'id="lock-subject"' in page
     assert 'id="lock-all"' in page
+    assert "refreshLocksFromServer" in page
+    assert "applyLockBags" in page
+    assert "loadLocksFallback" in page
+    assert "講師allは teachers のみ、生徒allは students のみ。相手側のロックは消さない" in page
     assert 'id="login-gate"' in page
     assert "canEdit" in page
     assert "canViewAll" in page
@@ -107,6 +114,10 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "can-fill" in page
     assert "slot-pick" in page
     assert "canFillSlot" in page
+    assert "講師画面でも can-swap 表示どおりに swap する" in page
+    assert "commitMoveHoliday" in page
+    assert "holidayMoveProblem" in page
+    assert "公休は左の日付（赤い枠）をクリックして移してください" in page
     assert "空きコマを選んでいます" in page
     assert "openOwnTimetable" in page
     assert "assignedStudents" in page
@@ -125,6 +136,8 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "short-lessons" in page
     assert "studentHasShortLessons" in page
     assert "studentShortCount" in page
+    assert "requestModeNeeds" in page
+    assert "対面希望をOLで埋めた分などは合計で足りれば不足にしない" in page
     assert "short-count" in page
     assert 'id="add-panel"' in page
     assert 'id="edit-add"' in page
@@ -152,12 +165,16 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert 'id="slot-candidates"' in page
     assert "bindEmptySlotHint" in page
     assert "commitSlotSuggestAdd" in page
+    assert "commitSlotSuggestMove" in page
+    assert "lessonsWhoCanMoveToSlot" in page
+    assert "移動できる生徒（青・クリックで移動）" in page
     assert "draftFromSlotSuggest" in page
     assert "slot-hint-on" in page
     assert "閉じは濃い灰、空きは白" in page
     assert "ol-only" in page
     assert "オンラインのみ可" in page
     assert "studentSlotCode === 2" in page
+    assert "非編集: ハイライトせず、生徒名/講師名クリックで即ページ切替" in page
     assert "講師ページのフォーカス生徒はカード強調だけ" in page
     assert "studentPhysicallyUnfinishable" in page
     assert "studentPhysicallyUnfinishableAny" in page
@@ -176,6 +193,10 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "allStudentNames" in page
     assert "person-campuses" in page
     assert "syncPersonNav" in page
+    assert 'id="teacher-wait-caps"' in page
+    assert "syncTeacherWaitCaps" in page
+    assert "maxGapBetween" in page
+    assert "maxWaitTotal" in page
     assert "申し込み校舎" in page
     assert "assignedTeachers" in page
     assert "teacherMeta" in page
@@ -184,6 +205,14 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "campusColleagueTeachers" in page
     assert "campusStudents" in page
     assert "unlockCampusesOf" in page
+    assert "needsStaffUnlock" in page
+    assert "unlockProblem" in page
+    assert "hasStaffPresenceAt" in page
+    assert "鍵なし非常勤のため、同校舎に鍵あけ可能な講師の在籍が必要です" in page
+    assert "expandEmployeePresence" in page
+    assert "employeePresenceAt" in page
+    assert "clearSelectionHighlights" in page
+    assert "編集ONにしなくても、編集権限があれば鍵マークを常時表示" in page
     assert "canSeeAllTeachers" in page
     assert "canSeeAllStudents" in page
     assert "管理職・スタッフは全員。校長・社員は鍵あけ校舎の範囲のみ" in page
@@ -228,6 +257,13 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "複数校舎OKなら置ける校舎を順に試し" in page
     assert "FACE_CAMPUSES" in page
     assert "travelClashReason" in page
+    assert "cellHasLessonCard" in page
+    assert "card:not(.travel)" in page
+    assert "pointer-events: none" in page
+    assert "resolveMoveCampus" in page
+    assert "moveProblemFlexible" in page
+    assert "onlineMoveCampusOptions" in page
+    assert "OLは新規追加と同様、隣校舎寄せ" in page
     assert "defaultAddTeacher" in page
     assert "pickedTeachersForStudent" in page
     assert "clearPickedTeachers" in page
@@ -244,6 +280,9 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "commitAttendCycle" in page
     assert "通塾on/off" in page
     assert "/attend" in page
+    assert "mergeAttendSlot" in page
+    assert "mergeDutySlot" in page
+    assert "連打時は古い応答で新しい変更を潰さない" in page
     assert "nextAttendCode" in page
     assert "syncAddCampusFromFields" in page
     assert "ADD_DRAFT_KEY" in page
@@ -252,6 +291,11 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "roster" in page
     assert 'id="attr-panel"' in page
     assert 'id="attr-open"' in page
+    assert 'id="attr-caps"' in page
+    assert "syncAttrCaps" in page
+    assert "countDelta" in page
+    assert "ngSubjectsLabel" in page
+    assert "連NG " in page
     assert 'id="attr-notes"' in page
     assert "注意事項" in page
     assert 'id="attr-alone-ng"' in page
@@ -278,8 +322,11 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "surveyPendingTeachers" in page
     assert "teacher-survey-pending" in page
     assert "studentMessages" in page
+    assert "teacherMessages" in page
     assert 'id="student-message"' in page
+    assert 'id="teacher-message"' in page
     assert "syncStudentMessage" in page
+    assert "syncTeacherMessage" in page
     assert "formatSurveyMessage" in page
     assert "PAYLOAD.courseStart" in page
     assert "ほどほど" in page

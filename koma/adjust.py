@@ -10,6 +10,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from koma.calendar_html import closed_marks, read_timetable, student_group_requests
+from koma.campuses import normalize_campus
 from koma.desks import ol_desk_problem
 from koma.model import Mode, Role, Student, Survey, Teacher
 from koma.ng_pairs import NgRules, alone_problem, employee_names, meet_problem, unlock_problem
@@ -31,6 +32,31 @@ def codes_payload(survey: Survey) -> dict:
     }
 
 
+def _patch_schedule_json(path: Path, update) -> bool:
+    """カレンダーHTMLの #schedule JSON を update(data) で書き換える。"""
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+    match = re.search(
+        r'(<script[^>]*id="schedule"[^>]*>)(.*?)(</script>)',
+        text,
+        re.S,
+    )
+    if match is None:
+        return False
+    try:
+        data = json.loads(match.group(2))
+    except json.JSONDecodeError:
+        return False
+    update(data)
+    encoded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+    path.write_text(
+        text[: match.start(2)] + encoded + text[match.end(2) :],
+        encoding="utf-8",
+    )
+    return True
+
+
 def patch_calendar_availability(root: Path, survey: Survey) -> int:
     """カレンダーHTMLに埋め込まれた出勤・通塾コードを最新のアンケートに合わせる。"""
     payload = codes_payload(survey)
@@ -38,27 +64,23 @@ def patch_calendar_availability(root: Path, survey: Survey) -> int:
     closed = payload["closed"]
     updated = 0
     for path in root.rglob("カレンダー.html"):
-        text = path.read_text(encoding="utf-8")
-        match = re.search(
-            r'(<script[^>]*id="schedule"[^>]*>)(.*?)(</script>)',
-            text,
-            re.S,
-        )
-        if match is None:
-            continue
-        try:
-            data = json.loads(match.group(2))
-        except json.JSONDecodeError:
-            continue
-        data["codes"] = codes
-        data["closed"] = closed
-        encoded = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
-        path.write_text(
-            text[: match.start(2)] + encoded + text[match.end(2) :],
-            encoding="utf-8",
-        )
-        updated += 1
+        if _patch_schedule_json(
+            path,
+            lambda data: data.update({"codes": codes, "closed": closed}),
+        ):
+            updated += 1
     return updated
+
+
+def sync_calendar_from_timetable(timetable: Path) -> bool:
+    """時間割xlsxの内容を隣のカレンダー.htmlのentriesへ反映する。"""
+    calendar = timetable.with_name("カレンダー.html")
+    entries = read_timetable(timetable)
+
+    def update(data: dict) -> None:
+        data["entries"] = entries
+
+    return _patch_schedule_json(calendar, update)
 
 
 def slot_facts(survey: Survey) -> dict:
@@ -134,6 +156,8 @@ def slot_facts(survey: Survey) -> dict:
                     campus for campus, duty in teacher.duties.items() if duty.can_unlock
                 ],
                 "gender": teacher.gender or "",
+                "maxGapBetween": teacher.max_gap_between,
+                "maxWaitTotal": teacher.max_wait_total,
             }
             for teacher in survey.teachers
         },
@@ -162,6 +186,11 @@ def slot_facts(survey: Survey) -> dict:
             student.name: student.message
             for student in survey.students
             if (student.message or "").strip()
+        },
+        "teacherMessages": {
+            teacher.name: teacher.message
+            for teacher in survey.teachers
+            if (teacher.message or "").strip()
         },
         "courseStart": survey.course.start.isoformat(),
         "courseEnd": survey.course.end.isoformat(),
@@ -309,16 +338,57 @@ def _people_maps(survey: Survey) -> tuple[dict[str, Teacher], dict[str, Student]
     )
 
 
+def holiday_move_problem(entries: list[dict], holiday: dict, day: date) -> str:
+    """公休を別日へ移せない理由。空なら移してよい。"""
+    if holiday.get("kind") != "公休":
+        return "公休ではありません"
+    teacher = holiday.get("teacher") or ""
+    if not teacher:
+        return "講師がありません"
+    iso = day.isoformat()
+    if holiday.get("date") == iso:
+        return ""
+    for row in entries:
+        if row is holiday:
+            continue
+        if row.get("kind") == "公休" and row.get("teacher") == teacher and row.get("date") == iso:
+            return "その日はすでに公休です"
+        if (
+            row.get("teacher") == teacher
+            and row.get("date") == iso
+            and row.get("kind") != "公休"
+            and row.get("period")
+        ):
+            return "その日に授業があるので公休にできません"
+    return ""
+
+
 def apply_move(path: Path, survey: Survey, spec: dict) -> str:
-    """時間割の1コマを別の時限へ書き換える。問題があれば理由を返し、ファイルは変えない。"""
+    """時間割の1コマを別の時限へ書き換える。問題があれば理由を返し、ファイルは変えない。
+
+    オンラインは HTML 側で隣コマの校舎へ寄せることがあるので、spec の campus を採用する。
+    公休は日付だけ移す。
+    """
     entries = read_timetable(path)
     lesson = _find_entry(entries, spec)
     if lesson is None:
         return "その授業が見つかりません"
+    destination = date.fromisoformat(spec["to"]["date"])
+    if lesson.get("kind") == "公休":
+        reason = holiday_move_problem(entries, lesson, destination)
+        if reason:
+            return reason
+        _rewrite_slot(path, spec, destination, period=None)
+        sync_calendar_from_timetable(path)
+        return ""
     facts = slot_facts(survey)
     teachers, students = _people_maps(survey)
-    destination = date.fromisoformat(spec["to"]["date"])
     period = int(spec["to"]["period"])
+    old_campus = lesson.get("campus") or ""
+    new_campus = old_campus
+    if lesson.get("mode") == "オンライン" and "campus" in spec:
+        new_campus = normalize_campus(str(spec.get("campus") or "").strip())
+        lesson["campus"] = new_campus
     reason = move_problem(
         entries,
         lesson,
@@ -333,8 +403,11 @@ def apply_move(path: Path, survey: Survey, spec: dict) -> str:
         students=students,
     )
     if reason:
+        lesson["campus"] = old_campus
         return reason
-    _rewrite_slot(path, spec, destination, period)
+    campus_arg = new_campus if new_campus != old_campus else None
+    _rewrite_slot(path, spec, destination, period, campus=campus_arg)
+    sync_calendar_from_timetable(path)
     return ""
 
 
@@ -370,18 +443,25 @@ def apply_swap(path: Path, survey: Survey, spec: dict) -> str:
             (spec["right"], left_day, left_period),
         ],
     )
+    sync_calendar_from_timetable(path)
     return ""
 
 
 def apply_delete(path: Path, spec: dict) -> str:
-    """個別授業の1行を消す。集団と公休は消さない。"""
+    """個別授業または公休の1行を消す。集団は消さない。"""
     entries = read_timetable(path)
     lesson = _find_entry(entries, spec)
     if lesson is None:
-        return "その授業が見つかりません"
-    if lesson.get("kind") not in _MOVABLE:
+        return "その行が見つかりません"
+    kind = lesson.get("kind") or ""
+    if kind == "公休":
+        _delete_row(path, spec)
+        sync_calendar_from_timetable(path)
+        return ""
+    if kind not in _MOVABLE:
         return "このコマは削除できません"
     _delete_row(path, spec)
+    sync_calendar_from_timetable(path)
     return ""
 
 
@@ -420,6 +500,7 @@ def apply_teacher_duty(path: Path | None, survey: Survey, survey_file: Path, spe
         reason = _delete_teacher_slot(path, teacher, day, period)
         if reason:
             return reason, {}
+        sync_calendar_from_timetable(path)
 
     payload = duty_payload_for(survey, teacher)
     payload["day"] = day.isoformat()
@@ -513,7 +594,7 @@ def apply_add(path: Path, survey: Survey, spec: dict) -> str:
     student = str(spec.get("student") or "").strip()
     subject = str(spec.get("subject") or "").strip()
     mode = str(spec.get("mode") or "").strip()
-    campus = str(spec.get("campus") or "").strip()
+    campus = normalize_campus(str(spec.get("campus") or "").strip())
     kind = str(spec.get("kind") or "").strip()
     if not teacher or not student or not subject:
         return "講師・生徒・科目を入れてください"
@@ -554,6 +635,7 @@ def apply_add(path: Path, survey: Survey, spec: dict) -> str:
     if reason:
         return reason
     _append_row(path, lesson, day, period)
+    sync_calendar_from_timetable(path)
     return ""
 
 
@@ -568,7 +650,9 @@ def apply_change(path: Path, survey: Survey, spec: dict) -> str:
     wanted = spec.get("set") or {}
     subject = str(wanted.get("subject") if "subject" in wanted else lesson.get("subject") or "").strip()
     mode = str(wanted.get("mode") if "mode" in wanted else lesson.get("mode") or "").strip()
-    campus = str(wanted.get("campus") if "campus" in wanted else lesson.get("campus") or "").strip()
+    campus = normalize_campus(
+        str(wanted.get("campus") if "campus" in wanted else lesson.get("campus") or "").strip()
+    )
     if not subject:
         return "科目が空です"
     if mode not in {"対面", "オンライン"}:
@@ -600,6 +684,7 @@ def apply_change(path: Path, survey: Survey, spec: dict) -> str:
         lesson["subject"], lesson["mode"], lesson["campus"] = backup
         return reason
     _rewrite_props(path, spec, subject=subject, mode=mode, campus=campus)
+    sync_calendar_from_timetable(path)
     return ""
 
 
@@ -729,6 +814,9 @@ def _travel_clash(
 ) -> bool:
     if not person or not campus:
         return False
+    # OLの校舎は講師卓。生徒は通っていないので対面移動判定を掛けない（HTMLと同じ）。
+    if field == "student" and lesson.get("mode") != "対面":
+        return False
     iso = day.isoformat()
     for row in entries:
         if row is lesson or row.get("kind") == "公休" or not row.get("period"):
@@ -793,35 +881,60 @@ def _online_teachers(entries: list[dict], lesson: dict, day: date, period: int, 
 
 def _find_entry(entries: list[dict], spec: dict) -> dict | None:
     source = spec["from"]
+    kind = spec.get("kind")
+    if kind == "公休":
+        for row in entries:
+            if row.get("kind") != "公休":
+                continue
+            if row.get("teacher") != spec.get("teacher"):
+                continue
+            if row.get("date") == source["date"]:
+                return row
+        return None
     for row in entries:
-        if row.get("kind") != spec.get("kind"):
+        if row.get("kind") != kind:
             continue
         if row.get("teacher") != spec.get("teacher") or row.get("student") != spec.get("student"):
             continue
         if row.get("subject") != spec.get("subject") or row.get("mode") != spec.get("mode"):
             continue
-        if row.get("date") == source["date"] and row.get("period") == int(source["period"]):
+        if row.get("date") == source["date"] and int(row.get("period") or 0) == int(source["period"]):
             return row
     return None
 
 
-def _rewrite_slot(path: Path, spec: dict, day: date, period: int) -> None:
-    _rewrite_many(path, [(spec, day, period)])
+def _rewrite_slot(
+    path: Path,
+    spec: dict,
+    day: date,
+    period: int | None,
+    *,
+    campus: str | None = None,
+) -> None:
+    _rewrite_many(path, [(spec, day, period, campus)])
 
 
-def _rewrite_many(path: Path, changes: list[tuple[dict, date, int]]) -> None:
+def _rewrite_many(path: Path, changes: list[tuple]) -> None:
     book = load_workbook(path)
     sheet = book.active
     header = [str(cell.value).strip() if cell.value is not None else "" for cell in sheet[1]]
     index = {name: pos + 1 for pos, name in enumerate(header)}
-    for spec, day, period in changes:
+    for change in changes:
+        if len(change) == 4:
+            spec, day, period, campus = change
+        else:
+            spec, day, period = change
+            campus = None
         source = spec["from"]
         for row in range(2, sheet.max_row + 1):
             if not _row_matches(sheet, index, row, spec, source):
                 continue
             sheet.cell(row, index["日付"]).value = day
             sheet.cell(row, index["曜日"]).value = _WEEKDAYS[day.weekday()]
-            sheet.cell(row, index["時限"]).value = period
+            if period is not None:
+                sheet.cell(row, index["時限"]).value = period
+            if campus is not None and "校舎" in index:
+                sheet.cell(row, index["校舎"]).value = campus
             break
     book.save(path)
     book.close()
@@ -889,12 +1002,6 @@ def _row_matches(sheet, index: dict[str, int], row: int, spec: dict, source: dic
         return False
     if _text(sheet.cell(row, index["講師"]).value) != spec.get("teacher"):
         return False
-    if _text(sheet.cell(row, index["生徒"]).value) != spec.get("student"):
-        return False
-    if _text(sheet.cell(row, index["科目"]).value) != spec.get("subject"):
-        return False
-    if _text(sheet.cell(row, index["形態"]).value) != spec.get("mode"):
-        return False
     current = sheet.cell(row, index["日付"]).value
     if isinstance(current, datetime):
         current_day = current.date()
@@ -904,8 +1011,22 @@ def _row_matches(sheet, index: dict[str, int], row: int, spec: dict, source: dic
         current_day = date.fromisoformat(current.strip()[:10])
     else:
         return False
+    if current_day != date.fromisoformat(str(source["date"])[:10]):
+        return False
+    if spec.get("kind") == "公休":
+        return True
+    if _text(sheet.cell(row, index["生徒"]).value) != (spec.get("student") or ""):
+        return False
+    if _text(sheet.cell(row, index["科目"]).value) != (spec.get("subject") or ""):
+        return False
+    if _text(sheet.cell(row, index["形態"]).value) != (spec.get("mode") or ""):
+        return False
     current_period = sheet.cell(row, index["時限"]).value
-    return current_day == date.fromisoformat(source["date"]) and int(current_period) == int(source["period"])
+    try:
+        period = int(current_period)
+    except (TypeError, ValueError):
+        return False
+    return period == int(source["period"])
 
 
 def _text(value) -> str:

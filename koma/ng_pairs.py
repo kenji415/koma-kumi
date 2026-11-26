@@ -8,6 +8,8 @@ from datetime import date
 from koma.model import Mode, Placement, Role, Student, Teacher
 
 EMPLOYEE_PRESENCE_SPAN = 6
+# 社員が出勤日にコマゼロでも在籍とみなす時限（3〜8限＝6コマ）
+EMPLOYEE_DEFAULT_PRESENCE = frozenset(range(3, 9))
 
 GENDER_ALONE_MESSAGE = (
     "非常勤の男講師と女生徒の対面は、同校舎同時限に他の対面講師か在籍社員が必要です"
@@ -78,12 +80,58 @@ def is_meet_pair(rules: NgRules, left: str, right: str) -> bool:
 
 
 def expanded_presence(periods: set[int]) -> set[int]:
-    """対面コマがある校舎での在籍時限。空きコマも含め、先頭〜末尾を在籍とみなす。"""
+    """コマからコマまで（先頭〜末尾）。鍵あけ可の非常勤の在籍。"""
     if not periods:
         return set()
     start = min(periods)
     end = max(periods)
     return set(range(start, end + 1))
+
+
+def expand_employee_presence(periods: set[int]) -> set[int]:
+    """社員の在籍。授業の幅を、最低6コマになるまで広げる（先に後ろ、次に前）。"""
+    if not periods:
+        return set()
+    lo = min(periods)
+    hi = max(periods)
+    while hi - lo + 1 < EMPLOYEE_PRESENCE_SPAN:
+        if hi < 8:
+            hi += 1
+        elif lo > 1:
+            lo -= 1
+        else:
+            break
+    while hi - lo + 1 < EMPLOYEE_PRESENCE_SPAN and lo > 1:
+        lo -= 1
+    return set(range(lo, hi + 1))
+
+
+def employee_presence(periods: set[int], *, work_day: bool = False) -> set[int]:
+    """社員／校長／管理の在籍時限。
+
+    コマあり → その幅を最低6コマに拡張。
+    コマなしで出勤日 → 3〜8限。
+    """
+    if periods:
+        return expand_employee_presence(periods)
+    if work_day:
+        return set(EMPLOYEE_DEFAULT_PRESENCE)
+    return set()
+
+
+def is_work_day(entries: list[dict], teacher: str, day: date) -> bool:
+    """公休が無ければ出勤日。"""
+    if not teacher:
+        return False
+    iso = day.isoformat()
+    for row in entries:
+        if (row.get("kind") or "") != "公休":
+            continue
+        if (row.get("teacher") or "") != teacher:
+            continue
+        if row.get("date") == iso:
+            return False
+    return True
 
 
 def face_teacher_periods(
@@ -146,13 +194,37 @@ def has_chaperone(
     for name in employees:
         if name == teacher:
             continue
-        present = expanded_presence(by_teacher.get(name, set()))
+        present = employee_presence(
+            by_teacher.get(name, set()),
+            work_day=is_work_day(entries, name, day),
+        )
         if period in present:
             return True
     return False
 
 
-UNLOCK_MESSAGE = "鍵なし非常勤のため、同校舎に社員の在籍が必要です"
+UNLOCK_MESSAGE = "鍵なし非常勤のため、同校舎に鍵あけ可能な講師の在籍が必要です"
+
+
+def unlock_capable_names(
+    teachers: dict[str, Teacher] | None,
+    campus: str,
+) -> set[str]:
+    """その校舎で鍵あけできる講師（社員以外の、duty.can_unlock）。"""
+    from koma.campuses import normalize_campus
+
+    if not teachers or not campus:
+        return set()
+    want = normalize_campus(campus)
+    found: set[str] = set()
+    for teacher in teachers.values():
+        if teacher.role in {Role.EMPLOYEE, Role.PRINCIPAL, Role.MANAGER}:
+            continue
+        for name, duty in teacher.duties.items():
+            if normalize_campus(name) == want and duty.can_unlock:
+                found.add(teacher.name)
+                break
+    return found
 
 
 def has_staff_presence(
@@ -163,12 +235,26 @@ def has_staff_presence(
     period: int,
     employees: set[str],
     skip=None,
+    teachers: dict[str, Teacher] | None = None,
 ) -> bool:
-    """同校舎に社員／校長／管理が在籍（対面の幅 or 同時限OL）していれば真。"""
-    if not campus or not employees:
+    """同校舎に鍵担当が在籍していれば真。
+
+    - 社員／校長／管理: 対面コマ幅を最低6に拡張。コマなし出勤日は3〜8限。同時限OLも可。
+    - 鍵あけ可の非常勤: 対面コマの先頭〜末尾だけ。
+    """
+    if not campus:
         return False
     by_teacher = face_teacher_periods(entries, day=day, campus=campus, skip=skip)
     for name in employees:
+        present = employee_presence(
+            by_teacher.get(name, set()),
+            work_day=is_work_day(entries, name, day),
+        )
+        if period in present:
+            return True
+    for name in unlock_capable_names(teachers, campus):
+        if name in employees:
+            continue
         present = expanded_presence(by_teacher.get(name, set()))
         if period in present:
             return True
@@ -182,7 +268,8 @@ def has_staff_presence(
             continue
         if row.get("date") != iso or int(row.get("period") or 0) != period:
             continue
-        if (row.get("teacher") or "") in employees:
+        teacher_name = row.get("teacher") or ""
+        if teacher_name in employees:
             return True
     return False
 
@@ -196,7 +283,7 @@ def unlock_problem(
     *,
     teachers: dict[str, Teacher] | None = None,
 ) -> str:
-    """鍵なし講師の対面／OLで、社員在籍が無ければ理由文。"""
+    """鍵なし講師の対面／OLで、鍵担当の在籍が無ければ理由文。"""
     from koma.campuses import needs_staff_unlock
 
     mode = lesson.get("mode") or ""
@@ -223,6 +310,7 @@ def unlock_problem(
         period=period,
         employees=employees,
         skip=None,
+        teachers=teachers,
     ):
         return ""
     return UNLOCK_MESSAGE

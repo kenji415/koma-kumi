@@ -114,6 +114,43 @@ def test_face_then_online_at_other_campus_needs_a_gap():
     assert ok.placed_count == 2
 
 
+def test_slide_teacher_blocks_does_not_create_student_campus_travel_clash():
+    """講師ブロックの後ろずらしで、生徒の別校舎対面が連コマになってはいけない。"""
+    from koma.solve import slide_teacher_blocks
+
+    day = date(2026, 12, 31)
+    yoshioka = Lesson(
+        id="石綿|吉岡|算数|face|0",
+        student="石綿 寛輝",
+        teacher="吉岡 英慈",
+        subject="算数",
+        mode=Mode.FACE,
+        campus="四谷校",
+    )
+    katsuyama = Lesson(
+        id="石綿|勝山|理科|face|0",
+        student="石綿 寛輝",
+        teacher="勝山 利信",
+        subject="理科",
+        mode=Mode.FACE,
+        campus="代々木校",
+    )
+    placements = [
+        Placement(yoshioka, Slot(day, 2)),
+        Placement(katsuyama, Slot(day, 4)),
+    ]
+    candidates = {
+        yoshioka.id: [Slot(day, period) for period in range(2, 9)],
+        katsuyama.id: [Slot(day, 4)],
+    }
+    moved = slide_teacher_blocks(placements, candidates)
+    by_period = {item.slot.period: item.lesson.campus for item in moved}
+    periods = sorted(by_period)
+    for left, right in zip(periods, periods[1:]):
+        if right - left == 1:
+            assert by_period[left] == by_period[right]
+
+
 def test_prefers_packing_same_campus_on_one_day():
     """同じ校舎なら日を分けず、1日に寄せる（校舎デー）。"""
     day = date(2026, 12, 25)

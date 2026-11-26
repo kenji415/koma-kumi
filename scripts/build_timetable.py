@@ -34,6 +34,7 @@ from koma.solve import (
     pull_teacher_holes,
     refill_unplaced_lessons,
     refill_with_local_swaps,
+    refill_by_pulling_into_teacher_holes,
     scatter_leftover_subjects,
     slide_teacher_blocks,
     slots_open_for,
@@ -517,6 +518,18 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
     part_list = list(part_result.placements) if part_result is not None else []
     before_staff = len(staff_placements)
     before_part = len(part_list)
+    boost_notes = [
+        f"{student.name}:{subject}+{count}"
+        for student in survey.students
+        for subject, count in student.refill_count_boosts.items()
+        if count > 0
+    ]
+    if boost_notes:
+        log(
+            "refill count-delta reserves "
+            f"{len(boost_notes)} ({', '.join(boost_notes[:12])}"
+            f"{'...' if len(boost_notes) > 12 else ''})"
+        )
     log("refill unplaced")
     staff_placements, part_list, filled = refill_unplaced_lessons(
         survey,
@@ -552,6 +565,64 @@ def main(seed: int = 1, destination: Path | None = None, plan: str = "", fresh_l
         f"swap +{swapped} "
         f"staff {before_staff_swap}->{len(staff_placements)} "
         f"part {before_part_swap}->{len(part_list)}"
+    )
+    log("refill pull into teacher holes")
+    before_staff_pull = len(staff_placements)
+    before_part_pull = len(part_list)
+    staff_placements, part_list, pulled = refill_by_pulling_into_teacher_holes(
+        survey,
+        staff_placements=staff_placements,
+        part_placements=part_list,
+        holidays=holidays,
+        days=days,
+        seed=seed,
+    )
+    if part_result is not None:
+        part_result.placements = part_list
+        part_result.placed_count = len(part_list)
+    log(
+        f"pull +{pulled} "
+        f"staff {before_staff_pull}->{len(staff_placements)} "
+        f"part {before_part_pull}->{len(part_list)}"
+    )
+    # 寄せ・入れ替えで空いたマスを、もう一度直埋め→局所入れ替えで埋める
+    log("refill after rearrange")
+    before_staff_again = len(staff_placements)
+    before_part_again = len(part_list)
+    staff_placements, part_list, filled_again = refill_unplaced_lessons(
+        survey,
+        staff_placements=staff_placements,
+        part_placements=part_list,
+        holidays=holidays,
+        days=days,
+        seed=seed + 1,
+    )
+    if part_result is not None:
+        part_result.placements = part_list
+        part_result.placed_count = len(part_list)
+    log(
+        f"refill2 +{filled_again} "
+        f"staff {before_staff_again}->{len(staff_placements)} "
+        f"part {before_part_again}->{len(part_list)}"
+    )
+    log("swap after rearrange")
+    before_staff_swap2 = len(staff_placements)
+    before_part_swap2 = len(part_list)
+    staff_placements, part_list, swapped_again = refill_with_local_swaps(
+        survey,
+        staff_placements=staff_placements,
+        part_placements=part_list,
+        holidays=holidays,
+        days=days,
+        seed=seed + 1,
+    )
+    if part_result is not None:
+        part_result.placements = part_list
+        part_result.placed_count = len(part_list)
+    log(
+        f"swap2 +{swapped_again} "
+        f"staff {before_staff_swap2}->{len(staff_placements)} "
+        f"part {before_part_swap2}->{len(part_list)}"
     )
     # 再埋め後の講師別件数で summary を更新
     by_teacher: dict[str, int] = {}

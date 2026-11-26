@@ -33,7 +33,14 @@ from koma.model import (
     WindowRequest,
 )
 from koma.desks import ol_desk_ok_for_placements, placements_as_rows
-from koma.ng_pairs import NgRules, employee_names, expanded_presence, requires_chaperone
+from koma.ng_pairs import (
+    NgRules,
+    employee_names,
+    employee_presence,
+    expanded_presence,
+    requires_chaperone,
+    unlock_capable_names,
+)
 
 _OL_CAMPUS_SEP = "|@"
 
@@ -1877,10 +1884,12 @@ def _apply_unlock_presence(
     fixed: list[Placement],
     teachers: dict[str, Teacher],
 ) -> None:
-    """鍵なし講師の対面／OLは、同校舎に社員在籍がある時限だけ。"""
+    """鍵なし講師の対面／OLは、同校舎に鍵担当の在籍がある時限だけ。
+
+    社員は固定分を最低6コマ幅（コマなし出勤日は3〜8）で見る。
+    鍵あけ可の非常勤は固定のコマ〜コマ。同じ求解内の社員対面は同時限のみ。
+    """
     employees = employee_names(teachers)
-    if not employees:
-        return
     need_vars: dict[tuple[str, Slot], list] = {}
     for (lesson_id, slot), variable in chosen.items():
         lesson = lesson_by_id[lesson_id]
@@ -1896,15 +1905,25 @@ def _apply_unlock_presence(
 
     fixed_employee_periods: dict[tuple[str, str, date], set[int]] = {}
     fixed_employee_ol: set[tuple[str, str, Slot]] = set()
+    fixed_unlock_pt_periods: dict[tuple[str, str, date], set[int]] = {}
+    employee_days_with_any: dict[str, set[date]] = {}
     for item in fixed:
-        if item.lesson.teacher not in employees:
+        name = item.lesson.teacher
+        if name in employees:
+            employee_days_with_any.setdefault(name, set()).add(item.slot.day)
+            if item.lesson.mode == Mode.FACE:
+                fixed_employee_periods.setdefault(
+                    (name, item.lesson.campus, item.slot.day), set()
+                ).add(item.slot.period)
+            elif item.lesson.mode == Mode.ONLINE:
+                fixed_employee_ol.add((item.lesson.campus, item.slot, name))
             continue
-        if item.lesson.mode == Mode.FACE:
-            fixed_employee_periods.setdefault(
-                (item.lesson.teacher, item.lesson.campus, item.slot.day), set()
+        if item.lesson.mode != Mode.FACE:
+            continue
+        if name in unlock_capable_names(teachers, item.lesson.campus):
+            fixed_unlock_pt_periods.setdefault(
+                (name, item.lesson.campus, item.slot.day), set()
             ).add(item.slot.period)
-        elif item.lesson.mode == Mode.ONLINE:
-            fixed_employee_ol.add((item.lesson.campus, item.slot, item.lesson.teacher))
 
     face_vars: dict[tuple[str, str, Slot], list] = {}
     ol_vars: dict[tuple[str, str, Slot], list] = {}
@@ -1921,15 +1940,28 @@ def _apply_unlock_presence(
         chaperones: list = []
         covered = False
         for employee in employees:
-            present = expanded_presence(
-                fixed_employee_periods.get((employee, campus, slot.day), set())
-            )
+            periods = fixed_employee_periods.get((employee, campus, slot.day), set())
+            any_that_day = slot.day in employee_days_with_any.get(employee, ())
+            # この校舎にコマあり → 最低6コマ幅。その日コマなし → 出勤日扱いで3〜8
+            if periods:
+                present = employee_presence(periods, work_day=False)
+            elif not any_that_day:
+                present = employee_presence(set(), work_day=True)
+            else:
+                present = set()
             if slot.period in present:
                 covered = True
                 break
             if (campus, slot, employee) in fixed_employee_ol:
                 covered = True
                 break
+        if not covered:
+            for (pt_name, pt_campus, pt_day), periods in fixed_unlock_pt_periods.items():
+                if pt_campus != campus or pt_day != slot.day:
+                    continue
+                if slot.period in expanded_presence(periods):
+                    covered = True
+                    break
         if covered:
             continue
         for employee in employees:
@@ -1946,7 +1978,6 @@ def _apply_unlock_presence(
                 if other_slot == slot:
                     chaperones.extend(other_vars)
         if not chaperones:
-            # 社員在籍の見込みがこのモデルに無い → 置けない
             for variable in variables:
                 model.add(variable == 0)
             continue
@@ -2054,8 +2085,9 @@ def _apply_ng_rules(
         for employee in employees:
             if employee == teacher:
                 continue
-            present = expanded_presence(
-                fixed_employee_periods.get((employee, campus, slot.day), set())
+            present = employee_presence(
+                fixed_employee_periods.get((employee, campus, slot.day), set()),
+                work_day=False,
             )
             if slot.period in present:
                 chaperones.append(1)
@@ -2945,6 +2977,22 @@ def _face_beside_group(face: set[int], groups: set[int]) -> int:
     return sum(1 for period in face if period - 1 in groups or period + 1 in groups)
 
 
+def _face_adjacent_campus_clash(items: list[tuple[Lesson, int]]) -> bool:
+    """対面の隣コマが別校舎なら真（移動1コマ不足）。"""
+    face = [
+        (period, lesson.campus)
+        for lesson, period in items
+        if lesson.mode == Mode.FACE and not lesson.group and lesson.campus
+    ]
+    face.sort()
+    for index in range(len(face) - 1):
+        left_period, left_campus = face[index]
+        right_period, right_campus = face[index + 1]
+        if right_period - left_period == 1 and left_campus != right_campus:
+            return True
+    return False
+
+
 def _day_shape_ok(
     old: list[tuple[Lesson, int]],
     new: list[tuple[Lesson, int]],
@@ -2954,6 +3002,9 @@ def _day_shape_ok(
     new_run = _longest_run({period for _, period in new})
     cap = rule.max_consecutive if rule is not None else None
     if new_run > old_run and (cap is None or new_run > cap):
+        return False
+    # 講師ブロックずらしで、別講師の別校舎対面と連コマになってはいけない
+    if _face_adjacent_campus_clash(new) and not _face_adjacent_campus_clash(old):
         return False
     if rule is not None:
         if not _gaps_within_limits(new, rule.max_gap):
@@ -3900,8 +3951,12 @@ def refill_unplaced_lessons(
 ) -> tuple[list[Placement], list[Placement], int]:
     """配置後に残った個別を、全体の空きへ再埋めする。
 
+    コマ増減のマイナス保留分があれば、ここで契約へ戻してから埋める。
     戻り値は (常勤配置, 非常勤配置, 今回新たに埋めた数)。
     """
+    from koma.count_deltas import apply_refill_count_boosts
+
+    apply_refill_count_boosts(survey)
     holiday_days = {name: set(offs) for name, offs in (holidays or {}).items()}
     course_days_list = days or sorted(
         {
@@ -4332,6 +4387,232 @@ def refill_with_local_swaps(
                 newly += 1
                 progressed = True
                 break
+            if progressed:
+                break
+        if not progressed:
+            break
+
+    return staff, part, newly
+
+
+def refill_by_pulling_into_teacher_holes(
+    survey: Survey,
+    *,
+    staff_placements: list[Placement],
+    part_placements: list[Placement],
+    holidays: dict[str, list[date]] | None = None,
+    days: list[date] | None = None,
+    seed: int = 1,
+    time_limit_seconds: float = 6,
+    max_attempts: int = 300,
+) -> tuple[list[Placement], list[Placement], int]:
+    """講師の空きへ既存コマを寄せ、空いた枠に未配置を入れる。
+
+    refill で「別日に空きはあるが1日上限などで入れられない」残りや、
+    local swap が衝突扱いしないケース向けの追加パス。
+    """
+    holiday_days = {name: set(offs) for name, offs in (holidays or {}).items()}
+    course_days_list = days or sorted(
+        {slot.day for student in survey.students for slot in student.availability}
+    )
+    horizon = [Slot(day, period) for day in course_days_list for period in range(1, 9)]
+    students = {student.name: student for student in survey.students}
+    teachers = {teacher.name: teacher for teacher in survey.teachers}
+    blocked = _blocked_group_slots(survey)
+    holds = group_holds(survey.group_sessions)
+    staff = list(staff_placements)
+    part = list(part_placements)
+    movable = [*staff, *part]
+    fixed_all: list[Placement] = [*holds, *movable]
+    placed_keys = {lesson_choice_key(item.lesson.id) for item in fixed_all if not item.lesson.group}
+    base_limits = {student.name: student.limits for student in survey.students}
+    # 1日上限などは緩めると「寄せて空ける」意味が薄れるのでベース制約のまま
+    spread = build_spread_profiles(survey.students, survey.course.start, survey.course.end)
+    ng = getattr(survey, "ng", None)
+    desks = survey.course.online_desk_limits
+
+    full_time_roles = {Role.EMPLOYEE, Role.PRINCIPAL, Role.MANAGER}
+    staff_names = {name for name, teacher in teachers.items() if teacher.role in full_time_roles}
+    part_names = {
+        name
+        for name, teacher in teachers.items()
+        if teacher.role == Role.PART_TIME and teacher.duties and teacher.availability is not None
+    }
+
+    expected_by_teacher: dict[str, list[Lesson]] = {}
+    for name in (*staff_names, *part_names):
+        lessons = expand_lessons(
+            placeable_contracts_for_teacher(survey, name),
+            allow_online_campus_choice=True,
+        )
+        if lessons:
+            expected_by_teacher[name] = lessons
+
+    def missing_lessons() -> list[Lesson]:
+        found: list[Lesson] = []
+        seen: set[str] = set()
+        for name in sorted(
+            expected_by_teacher,
+            key=lambda teacher_name: (
+                -len(
+                    {
+                        lesson_choice_key(lesson.id)
+                        for lesson in expected_by_teacher[teacher_name]
+                        if lesson_choice_key(lesson.id) not in placed_keys
+                    }
+                ),
+                teacher_name,
+            ),
+        ):
+            for lesson in expected_by_teacher[name]:
+                key = lesson_choice_key(lesson.id)
+                if key in placed_keys or key in seen:
+                    continue
+                seen.add(key)
+                found.append(lesson)
+        return found
+
+    def open_for(lesson: Lesson) -> list[Slot]:
+        return slots_open_for(
+            lesson,
+            students.get(lesson.student),
+            teachers.get(lesson.teacher),
+            holiday_days.get(lesson.teacher, set()),
+            horizon,
+            blocked.get(lesson.teacher),
+        )
+
+    def accept_chunk(items: list[Placement], displaced: list[Placement]) -> None:
+        nonlocal movable, staff, part, fixed_all
+        remove_ids = {id(item) for item in displaced}
+        movable = [item for item in movable if id(item) not in remove_ids]
+        staff = [item for item in staff if id(item) not in remove_ids]
+        part = [item for item in part if id(item) not in remove_ids]
+        for item in displaced:
+            placed_keys.discard(lesson_choice_key(item.lesson.id))
+        for item in items:
+            key = lesson_choice_key(item.lesson.id)
+            placed_keys.add(key)
+            movable.append(item)
+            if item.lesson.teacher in staff_names:
+                staff.append(item)
+            else:
+                part.append(item)
+        fixed_all = [*holds, *movable]
+
+    newly = 0
+    attempts = 0
+    tried: set[str] = set()
+
+    while attempts < max_attempts:
+        missing = missing_lessons()
+        if not missing:
+            break
+        progressed = False
+        for lesson in missing:
+            key = lesson_choice_key(lesson.id)
+            if key in tried:
+                continue
+            own = [
+                item
+                for item in movable
+                if item.lesson.teacher == lesson.teacher
+                and not item.lesson.group
+                and item.slot
+            ]
+            if not own:
+                tried.add(key)
+                continue
+            open_u = set(open_for(lesson))
+            # 未配置が欲しがるマスを空けられる既存から先に試す
+            ranked = sorted(
+                own,
+                key=lambda item: (
+                    0 if item.slot in open_u else 1,
+                    item.slot.day.toordinal(),
+                    item.slot.period,
+                ),
+            )
+            busy_teacher = {(item.lesson.teacher, item.slot) for item in movable}
+            holes = [
+                slot
+                for slot in open_u
+                if (lesson.teacher, slot) not in busy_teacher
+            ]
+            # 穴が無くても「既存をどかして未配置を入れる」は試す
+            for blocker in ranked:
+                if attempts >= max_attempts:
+                    break
+                attempts += 1
+                displaced = [blocker]
+                displaced_key = lesson_choice_key(blocker.lesson.id)
+                remaining_fixed = [
+                    item
+                    for item in fixed_all
+                    if lesson_choice_key(item.lesson.id) != displaced_key
+                ]
+                chunk_lessons = [lesson, blocker.lesson]
+                unique: list[Lesson] = []
+                seen_chunk: set[str] = set()
+                for item in chunk_lessons:
+                    chunk_key = lesson_choice_key(item.id)
+                    if chunk_key in seen_chunk:
+                        continue
+                    seen_chunk.add(chunk_key)
+                    unique.append(item)
+                expanded: list[Lesson] = []
+                cand: dict[str, list[Slot]] = {}
+                for item in unique:
+                    variants = [
+                        other
+                        for other in expected_by_teacher.get(item.teacher, [])
+                        if lesson_choice_key(other.id) == lesson_choice_key(item.id)
+                    ] or [item]
+                    for variant in variants:
+                        expanded.append(variant)
+                        # 退避側は元スロット＋講師の空きを優先候補に
+                        slots = list(open_for(variant))
+                        if lesson_choice_key(variant.id) == displaced_key and holes:
+                            prefer = set(holes) | {blocker.slot}
+                            slots = sorted(
+                                slots,
+                                key=lambda slot: (0 if slot in prefer else 1, slot.day, slot.period),
+                            )
+                        cand[variant.id] = slots
+                result = solve(
+                    expanded,
+                    cand,
+                    time_limit_seconds=time_limit_seconds,
+                    seed=seed + attempts,
+                    limits=base_limits,
+                    fixed=remaining_fixed,
+                    spread=spread,
+                    online_desks=desks,
+                    teachers=teachers,
+                    students=students,
+                    ng=ng,
+                    relax=False,
+                    gap_free_holes=8,
+                    gap_weight=0,
+                )
+                placed_now = {lesson_choice_key(item.lesson.id) for item in result.placements}
+                if key not in placed_now or displaced_key not in placed_now:
+                    continue
+                kept: list[Placement] = []
+                seen_place: set[str] = set()
+                for item in result.placements:
+                    place_key = lesson_choice_key(item.lesson.id)
+                    if place_key not in seen_chunk or place_key in seen_place:
+                        continue
+                    seen_place.add(place_key)
+                    kept.append(item)
+                if key not in seen_place or displaced_key not in seen_place:
+                    continue
+                accept_chunk(kept, displaced)
+                newly += 1
+                progressed = True
+                break
+            tried.add(key)
             if progressed:
                 break
         if not progressed:

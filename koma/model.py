@@ -146,6 +146,7 @@ class Teacher:
     max_gap_between: int | None = None
     max_wait_total: int | None = None
     gender: str = ""  # 男 / 女 / 空
+    message: str = ""  # 非常勤アンケート message 列
 
     @property
     def work_campuses(self) -> tuple[str, ...]:
@@ -291,6 +292,8 @@ class Student:
     outside_nominations: list[dict] = field(default_factory=list)
     # 属性フォーム表示用（空文字＝シート未入力。内部 limits のデフォルトとは別）
     attr_form: dict[str, str] = field(default_factory=dict)
+    # コマ増減のマイナス分。本組では外し、再埋めで足し戻す科目→コマ数
+    refill_count_boosts: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

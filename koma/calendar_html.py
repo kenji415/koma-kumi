@@ -218,10 +218,14 @@ def write_calendar(
     plan: str = "",
     group_kinds: dict[str, str] | None = None,
 ) -> None:
+    from koma.locks import load_locks
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     merged = dict(facts or {})
     if plan:
         merged["plan"] = plan
+    if "locks" not in merged:
+        merged["locks"] = load_locks(destination.parent / "locks.json")
     entries = read_timetable(timetable)
     align_entry_names(entries, merged)
     if group_kinds:
@@ -260,6 +264,7 @@ def render_calendar(
         "surveyPendingStudents": extra.get("surveyPendingStudents") or [],
         "surveyPendingTeachers": extra.get("surveyPendingTeachers") or [],
         "studentMessages": extra.get("studentMessages") or {},
+        "teacherMessages": extra.get("teacherMessages") or {},
         "studentAttrs": extra.get("studentAttrs") or {},
         "ng": extra.get("ng") or {"alone": [], "meet": []},
         "employees": extra.get("employees") or [],
@@ -268,6 +273,8 @@ def render_calendar(
         "studentGroupRequests": extra.get("studentGroupRequests") or {},
         "studentGenders": extra.get("studentGenders") or {},
         "plan": extra.get("plan", ""),
+        "locks": extra.get("locks")
+        or {"teachers": [], "students": [], "lessons": [], "subjects": []},
         "logins": extra.get("logins", []),
         "courseName": extra.get("courseName") or "講習",
         "courseStart": extra.get("courseStart") or "",
@@ -491,6 +498,20 @@ _PAGE = """<!DOCTYPE html>
   .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
   .who-pick { display: flex; align-items: center; gap: 8px; font-weight: 700; }
   .person-campuses { font-size: 13px; color: var(--muted); font-weight: 700; }
+  .teacher-wait-caps {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.25;
+    white-space: nowrap;
+  }
+  .teacher-wait-caps[hidden] { display: none !important; }
+  .attr-caps {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.25;
+    white-space: nowrap;
+  }
+  .attr-caps[hidden] { display: none !important; }
   .who-pick select {
     font: inherit;
     font-weight: 400;
@@ -537,7 +558,7 @@ _PAGE = """<!DOCTYPE html>
     border: 1px solid var(--line);
     background: var(--panel);
   }
-  .student-message {
+  .student-message, .teacher-message {
     margin-top: 8px;
     padding: 4px 2px 2px;
     font-size: 11px;
@@ -671,6 +692,9 @@ _PAGE = """<!DOCTYPE html>
     color: #2e7d32;
     font-weight: 700;
   }
+  #slot-candidates button.slot-cand.move {
+    color: #1565c0;
+  }
   #slot-candidates button.slot-cand:hover { opacity: 0.75; }
   .cell.slot-hint-on { box-shadow: inset 0 0 0 2px var(--accent); }
   .meta { font-size: 10px; line-height: 1.25; color: var(--muted); }
@@ -678,7 +702,8 @@ _PAGE = """<!DOCTYPE html>
   .card.travel {
     background: color-mix(in srgb, #8a9098 22%, #f3f1ec);
     color: #5c5852;
-    cursor: default;
+    cursor: inherit;
+    pointer-events: none;
     text-align: center;
     font-weight: 700;
     font-size: 11px;
@@ -720,9 +745,11 @@ _PAGE = """<!DOCTYPE html>
     font-size: 10px;
   }
   .card.picked { outline: 2px solid var(--accent); outline-offset: 1px; }
-  .cell.can-move, .cell.slot-pick { box-shadow: inset 0 0 0 2px #f0a8b8; cursor: pointer; }
+  .date .tag.picked { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .date .tag.can-pick { cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+  .cell.can-move, .cell.slot-pick, .date.can-move { box-shadow: inset 0 0 0 2px #f0a8b8; cursor: pointer; }
   .cell.can-displace { box-shadow: inset 0 0 0 2px #1565c0; cursor: pointer; }
-  .card.can-swap, .card.can-fill, .card.can-delete { outline: 2px solid #f0a8b8; outline-offset: -1px; }
+  .card.can-swap, .card.can-fill, .card.can-delete, .date .tag.can-delete { outline: 2px solid #f0a8b8; outline-offset: -1px; }
   .card.displacing { outline: 2px solid #1565c0; outline-offset: -1px; }
   .add-panel {
     display: flex;
@@ -835,7 +862,7 @@ _PAGE = """<!DOCTYPE html>
     .sheet { overflow: visible; max-height: none; border: none; }
     .head, .date { position: static; }
     .grid.focusing .card:not(.on) { opacity: 1; outline: none; }
-    .cell.can-move, .cell.slot-pick, .cell.can-displace, .cell.student-open { box-shadow: none; }
+    .cell.can-move, .cell.slot-pick, .cell.can-displace, .cell.student-open, .date.can-move { box-shadow: none; }
     .card.can-swap, .card.can-fill, .card.can-delete, .card.displacing { outline: none; }
   }
   .login-gate {
@@ -995,7 +1022,9 @@ _PAGE = """<!DOCTYPE html>
       <button type="button" id="next-person">次の講師</button>
       <span class="person-campuses" id="person-campuses" hidden></span>
       <button type="button" id="print">印刷</button>
+      <span class="teacher-wait-caps" id="teacher-wait-caps" hidden></span>
       <button type="button" id="attr-open" hidden>属性を編集</button>
+      <span class="attr-caps" id="attr-caps" hidden></span>
       <button type="button" id="clear-focus" hidden>強調を解除</button>
       <span id="move-note"></span>
       <div id="slot-candidates" hidden></div>
@@ -1059,6 +1088,7 @@ _PAGE = """<!DOCTYPE html>
     <div class="request" id="request" hidden></div>
     <div class="sheet" id="board"></div>
     <div class="student-message" id="student-message" hidden></div>
+    <div class="teacher-message" id="teacher-message" hidden></div>
   </main>
 </div>
 <script id="schedule" type="application/json">__DATA__</script>
@@ -1079,6 +1109,7 @@ const OUTSIDE_NOMINATIONS = PAYLOAD.outsideNominations || {};
 const SURVEY_PENDING_STUDENTS = new Set(PAYLOAD.surveyPendingStudents || []);
 const SURVEY_PENDING_TEACHERS = new Set(PAYLOAD.surveyPendingTeachers || []);
 const STUDENT_MESSAGES = PAYLOAD.studentMessages || {};
+const TEACHER_MESSAGES = PAYLOAD.teacherMessages || {};
 let STUDENT_ATTRS = PAYLOAD.studentAttrs || {};
 let NG = PAYLOAD.ng || { alone: [], meet: [] };
 const EMPLOYEES = new Set(PAYLOAD.employees || []);
@@ -1175,6 +1206,7 @@ function syncLoginUi() {
     bar.hidden = true;
     tools.hidden = false;
     planActions.hidden = false;
+    syncLockButtons();
     return;
   }
   if (!session) {
@@ -1194,6 +1226,7 @@ function syncLoginUi() {
     document.getElementById("edit-attend").hidden = true;
     document.getElementById("edit-toggle").className = "";
     document.getElementById("add-panel").hidden = true;
+    syncLockButtons();
     return;
   }
   gate.hidden = true;
@@ -1221,6 +1254,7 @@ function syncLoginUi() {
   }
   syncDutyToolVisibility();
   syncAttendToolVisibility();
+  syncLockButtons();
 }
 function syncDutyToolVisibility() {
   const duty = document.getElementById("edit-duty");
@@ -1243,28 +1277,90 @@ function syncAttendToolVisibility() {
   }
 }
 loadSession();
-function loadLocks() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(LOCK_KEY) || "{}");
-    return {
-      teachers: new Set(Array.isArray(raw.teachers) ? raw.teachers : []),
-      students: new Set(Array.isArray(raw.students) ? raw.students : []),
-      lessons: new Set(Array.isArray(raw.lessons) ? raw.lessons : []),
-      subjects: new Set(Array.isArray(raw.subjects) ? raw.subjects : []),
-    };
-  } catch (error) {
-    return { teachers: new Set(), students: new Set(), lessons: new Set(), subjects: new Set() };
-  }
+function emptyLockBags() {
+  return { teachers: new Set(), students: new Set(), lessons: new Set(), subjects: new Set() };
 }
-function saveLocks() {
-  localStorage.setItem(LOCK_KEY, JSON.stringify({
+function bagsFromLockPayload(raw) {
+  const data = raw || {};
+  return {
+    teachers: new Set(Array.isArray(data.teachers) ? data.teachers.filter(Boolean) : []),
+    students: new Set(Array.isArray(data.students) ? data.students.filter(Boolean) : []),
+    lessons: new Set(Array.isArray(data.lessons) ? data.lessons.filter(Boolean) : []),
+    subjects: new Set(Array.isArray(data.subjects) ? data.subjects.filter(Boolean) : []),
+  };
+}
+function loadLocksFallback() {
+  // 埋め込みHTMLは古いことがあるのでフォールバックのみ。正本は locks.json（GET /locks）
+  try {
+    const local = bagsFromLockPayload(JSON.parse(localStorage.getItem(LOCK_KEY) || "{}"));
+    if (
+      local.teachers.size ||
+      local.students.size ||
+      local.lessons.size ||
+      local.subjects.size
+    ) {
+      return local;
+    }
+  } catch (error) {
+    /* ignore */
+  }
+  return bagsFromLockPayload(PAYLOAD.locks || {});
+}
+function lockPayload() {
+  return {
     teachers: [...locks.teachers].sort((a, b) => a.localeCompare(b, "ja")),
     students: [...locks.students].sort((a, b) => a.localeCompare(b, "ja")),
     lessons: [...locks.lessons].sort(),
     subjects: [...locks.subjects].sort(),
-  }));
+    plan: PLAN || "",
+  };
 }
-const locks = loadLocks();
+function applyLockBags(raw) {
+  const next = bagsFromLockPayload(raw);
+  locks.teachers.clear();
+  locks.students.clear();
+  locks.lessons.clear();
+  locks.subjects.clear();
+  for (const name of next.teachers) locks.teachers.add(name);
+  for (const name of next.students) locks.students.add(name);
+  for (const key of next.lessons) locks.lessons.add(key);
+  for (const key of next.subjects) locks.subjects.add(key);
+  localStorage.setItem(LOCK_KEY, JSON.stringify(lockPayload()));
+}
+let lockSaveGeneration = 0;
+function saveLocks() {
+  const generation = ++lockSaveGeneration;
+  const payload = lockPayload();
+  localStorage.setItem(LOCK_KEY, JSON.stringify(payload));
+  fetch("/locks", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+    .then((response) => (response.ok ? response.json() : null))
+    .then((body) => {
+      if (generation !== lockSaveGeneration) return;
+      if (body && body.locks) applyLockBags(body.locks);
+      syncLockButtons();
+      renderPeople();
+      renderBoard();
+    })
+    .catch(() => {});
+}
+function refreshLocksFromServer() {
+  // locks.json を正本として読み、講師解除などで生徒ロックが消えないよう揃える
+  const query = PLAN ? "?plan=" + encodeURIComponent(PLAN) : "";
+  return fetch("/locks" + query)
+    .then((response) => (response.ok ? response.json() : Promise.reject()))
+    .then((body) => {
+      applyLockBags(body);
+      syncLockButtons();
+      renderPeople();
+      renderBoard();
+    })
+    .catch(() => {});
+}
+const locks = loadLocksFallback();
 function lessonLockKey(lesson) {
   if (!lesson) return "";
   return [
@@ -1321,7 +1417,8 @@ function syncLockButtons() {
   const subjectBtn = document.getElementById("lock-subject");
   const allBtn = document.getElementById("lock-all");
   if (!lessonBtn || !subjectBtn || !allBtn) return;
-  const show = Boolean(state.edit && canEdit());
+  // 編集ONにしなくても、編集権限があれば鍵マークを常時表示
+  const show = Boolean(canEdit());
   lessonBtn.hidden = !show;
   subjectBtn.hidden = !show;
   allBtn.hidden = !show;
@@ -1520,12 +1617,37 @@ function syncPersonNav() {
     box.textContent = campuses.length
       ? "申し込み校舎: " + campuses.join("・")
       : "申し込み校舎: （なし）";
+    syncTeacherWaitCaps();
     return;
   }
   const campuses = teacherCampusesOf(state.name);
   box.textContent = campuses.length
     ? "勤務校舎: " + campuses.join("・")
     : "勤務校舎: （なし）";
+  syncTeacherWaitCaps();
+}
+function syncTeacherWaitCaps() {
+  const box = document.getElementById("teacher-wait-caps");
+  if (!box) return;
+  if (state.mode !== "teacher" || !state.name) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  const meta = teacherMetaFor(state.name) || {};
+  const gap = meta.maxGapBetween;
+  const total = meta.maxWaitTotal;
+  const bits = [];
+  if (gap === 0 || gap) bits.push("待機可能間コマ " + gap);
+  if (total === 0 || total) bits.push("合計待機コマ " + total);
+  if (!bits.length) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  box.textContent = bits.join(" · ");
+  box.title = state.name + " の待機可能間コマ・合計待機コマ";
 }
 function studentCampusesOf(name) {
   const table = ROSTER.studentCampuses || {};
@@ -1642,6 +1764,28 @@ function teacherRoleRank(name) {
   if (role === "非常勤") return 3;
   return 4;
 }
+function campusListRank(campus) {
+  if (!campus) return 10000;
+  const idx = CAMPUSES.indexOf(campus);
+  if (idx >= 0) return idx;
+  return 9000;
+}
+function teacherPrimaryCampus(name) {
+  /** 複数校舎持ちは CAMPUSES 順で最先の校舎に寄せて並べる。 */
+  const campuses = teacherCampusesOf(name);
+  if (!campuses.length) return "";
+  let best = campuses[0];
+  let bestRank = campusListRank(best);
+  for (let i = 1; i < campuses.length; i += 1) {
+    const campus = campuses[i];
+    const rank = campusListRank(campus);
+    if (rank < bestRank) {
+      best = campus;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
 function sharesCampusWith(left, right) {
   const campuses = new Set(teacherCampusesOf(left));
   if (!campuses.size) return false;
@@ -1662,11 +1806,14 @@ function teacherRosterRank(name) {
   return fuzzy >= 0 ? fuzzy : 100000 + compactName(name).charCodeAt(0);
 }
 function compareTeacherList(a, b, selfName) {
-  // 講師属性シートの行順。同順なら名前。
-  const left = teacherRosterRank(a);
-  const right = teacherRosterRank(b);
-  if (left !== right) return left - right;
-  return compareName(a, b);
+  // 校舎ごと → その中で社員（校長・管理含む）→非常勤 → 名前。
+  const campusCmp = campusListRank(teacherPrimaryCampus(a)) - campusListRank(teacherPrimaryCampus(b));
+  if (campusCmp) return campusCmp;
+  const roleCmp = teacherRoleRank(a) - teacherRoleRank(b);
+  if (roleCmp) return roleCmp;
+  const nameCmp = compareName(a, b);
+  if (nameCmp) return nameCmp;
+  return teacherRosterRank(a) - teacherRosterRank(b);
 }
 function sortTeacherNames(list, selfName) {
   const self = resolveTeacherName(selfName);
@@ -2434,7 +2581,122 @@ function moveProblem(lesson, day, period, placing) {
     const alone = aloneNgProblem(lesson, day, period);
     if (alone) return alone;
   }
+  {
+    const unlock = unlockProblem(lesson, day, period);
+    if (unlock) return unlock;
+  }
   return "";
+}
+
+function needsStaffUnlock(teacher, campus) {
+  /** その校舎に勤務はあるが鍵なし（出向のみ）なら鍵担当の在籍が必要。 */
+  if (!teacher || !campus) return false;
+  const work = teacherCampusesOf(teacher);
+  if (!work.includes(campus)) return false;
+  return !unlockCampusesOf(teacher).includes(campus);
+}
+
+function isTeacherWorkDay(picture, teacher, day) {
+  return !picture.some((row) => row.kind === "公休" && row.teacher === teacher && row.date === day);
+}
+
+function expandEmployeePresence(periods) {
+  /** 社員: コマ幅を最低6コマまで広げる（先に後ろ、次に前）。 */
+  if (!periods || !periods.size) return new Set();
+  let lo = 9;
+  let hi = 0;
+  for (const value of periods) {
+    if (value < lo) lo = value;
+    if (value > hi) hi = value;
+  }
+  while (hi - lo + 1 < 6) {
+    if (hi < 8) hi += 1;
+    else if (lo > 1) lo -= 1;
+    else break;
+  }
+  while (hi - lo + 1 < 6 && lo > 1) lo -= 1;
+  const found = new Set();
+  for (let p = lo; p <= hi; p += 1) found.add(p);
+  return found;
+}
+
+function employeePresenceAt(periods, workDay) {
+  if (periods && periods.size) return expandEmployeePresence(periods);
+  if (workDay) return new Set([3, 4, 5, 6, 7, 8]);
+  return new Set();
+}
+
+function expandPartTimeUnlockPresence(periods) {
+  /** 鍵あけ可の非常勤: コマからコマまで。 */
+  if (!periods || !periods.size) return new Set();
+  let lo = 9;
+  let hi = 0;
+  for (const value of periods) {
+    if (value < lo) lo = value;
+    if (value > hi) hi = value;
+  }
+  const found = new Set();
+  for (let p = lo; p <= hi; p += 1) found.add(p);
+  return found;
+}
+
+function teacherHasUnlockAt(teacher, campus) {
+  return unlockCampusesOf(teacher).includes(campus);
+}
+
+function hasStaffPresenceAt(picture, campus, day, period) {
+  /**
+   * 社員: 対面コマを最低6コマ幅。その日コマなし出勤日は3〜8。同時限OLも可。
+   * 鍵あけ可の非常勤: 対面コマの先頭〜末尾。
+   */
+  if (!campus) return false;
+  const facePeriods = {};
+  const employeeDays = new Set();
+  for (const row of picture) {
+    if (row.kind === "公休" || !row.period || row.date !== day) continue;
+    if (EMPLOYEES.has(row.teacher)) employeeDays.add(row.teacher);
+    if (row.mode !== "対面" || row.campus !== campus) continue;
+    if (!row.teacher) continue;
+    if (!facePeriods[row.teacher]) facePeriods[row.teacher] = new Set();
+    facePeriods[row.teacher].add(row.period);
+  }
+  for (const name of EMPLOYEES) {
+    const periods = facePeriods[name];
+    const workDay = isTeacherWorkDay(picture, name, day) && !employeeDays.has(name);
+    const present = employeePresenceAt(periods, workDay);
+    if (present.has(period)) return true;
+  }
+  for (const [name, periods] of Object.entries(facePeriods)) {
+    if (EMPLOYEES.has(name)) continue;
+    if (!teacherHasUnlockAt(name, campus)) continue;
+    if (expandPartTimeUnlockPresence(periods).has(period)) return true;
+  }
+  for (const row of picture) {
+    if (row.mode !== "オンライン" || row.campus !== campus || row.date !== day || row.period !== period) {
+      continue;
+    }
+    if (EMPLOYEES.has(row.teacher)) return true;
+  }
+  return false;
+}
+
+function unlockProblem(lesson, day, period) {
+  if (lesson.mode !== "対面" && lesson.mode !== "オンライン") return "";
+  const campus = lesson.campus || "";
+  if (!needsStaffUnlock(lesson.teacher, campus)) return "";
+  const picture = [];
+  let found = false;
+  for (const row of DATA) {
+    if (row === lesson) {
+      picture.push(Object.assign({}, lesson, { date: day, period: period }));
+      found = true;
+    } else {
+      picture.push(row);
+    }
+  }
+  if (!found) picture.push(Object.assign({}, lesson, { date: day, period: period }));
+  if (hasStaffPresenceAt(picture, campus, day, period)) return "";
+  return "鍵なし非常勤のため、同校舎に鍵あけ可能な講師の在籍が必要です";
 }
 
 function isMeetNg(left, right) {
@@ -2487,13 +2749,7 @@ function aloneNgProblem(lesson, day, period) {
     if (name === lesson.teacher) continue;
     const periods = facePeriods[name];
     if (!periods || !periods.size) continue;
-    let lo = 9;
-    let hi = 0;
-    for (const value of periods) {
-      if (value < lo) lo = value;
-      if (value > hi) hi = value;
-    }
-    if (period >= lo && period <= hi) return "";
+    if (expandEmployeePresence(periods).has(period)) return "";
   }
   return reason;
 }
@@ -2616,6 +2872,10 @@ function canAddFromSlotSuggest() {
   return Boolean(state.edit && canEdit());
 }
 
+function canMoveFromSlotSuggest() {
+  return Boolean(state.edit && canEdit());
+}
+
 function studentsWhoCanUseSlot(day, period) {
   /** 講師画面の空枠ヒント。閲覧でも候補を緑表示。追加クリックは編集時のみ。 */
   if (state.mode !== "teacher" || !state.name || !day || !period) return [];
@@ -2666,6 +2926,53 @@ function studentsWhoCanUseSlot(day, period) {
     const bNeed = b.short > 0 ? 0 : 1;
     if (aNeed !== bNeed) return aNeed - bNeed;
     if (b.short !== a.short) return b.short - a.short;
+    return compareName(a.name, b.name);
+  });
+  return list;
+}
+
+function slotMoveFromLabel(lesson) {
+  if (!lesson || !lesson.date || !lesson.period) return "";
+  return lesson.date.slice(5).replace("-", "/") + " " + lesson.period + "限";
+}
+
+function lessonsWhoCanMoveToSlot(day, period) {
+  /** この空枠へ移動できる、いまの講師の個別コマ。 */
+  if (state.mode !== "teacher" || !state.name || !day || !period) return [];
+  const teacher = state.name;
+  const list = [];
+  for (const row of DATA) {
+    if (row.teacher !== teacher) continue;
+    if (row.kind !== "非常勤個別" && row.kind !== "常勤個別") continue;
+    if (!row.student || !row.period) continue;
+    if (row.date === day && row.period === period) continue;
+    if (lessonLocked(row)) continue;
+    const campus = resolveMoveCampus(row, day, period);
+    if (campus === null) continue;
+    list.push({
+      name: row.student,
+      short: studentShortCount(row.student, [teacher]),
+      subject: row.subject || "",
+      mode: row.mode || "",
+      campus: campus || row.campus || "",
+      lesson: row,
+      fromLabel: slotMoveFromLabel(row),
+      placeable: true,
+      movable: true,
+      impossible: false,
+    });
+  }
+  list.sort((a, b) => {
+    const aSame = a.lesson && a.lesson.date === day ? 0 : 1;
+    const bSame = b.lesson && b.lesson.date === day ? 0 : 1;
+    if (aSame !== bSame) return aSame - bSame;
+    const aNeed = a.short > 0 ? 0 : 1;
+    const bNeed = b.short > 0 ? 0 : 1;
+    if (aNeed !== bNeed) return aNeed - bNeed;
+    if (b.short !== a.short) return b.short - a.short;
+    const aPeriod = a.lesson ? a.lesson.period : 99;
+    const bPeriod = b.lesson ? b.lesson.period : 99;
+    if (aPeriod !== bPeriod) return aPeriod - bPeriod;
     return compareName(a.name, b.name);
   });
   return list;
@@ -2729,10 +3036,9 @@ function draftFromSlotSuggest(student, day, period) {
     if (!teacherNameMatches(want.teacher, teacher)) continue;
     const got = placedMap.get(requestLineKey(want)) || { face: 0, online: 0 };
     const subject = want.subject || SUBJECTS[0];
-    const faceNeed = Math.max(0, (want.face || 0) - (got.face || 0));
-    const onlineNeed = Math.max(0, (want.online || 0) - (got.online || 0));
-    if (faceOk && faceNeed > 0) picks.push({ subject, mode: "対面", need: faceNeed });
-    if (onlineOk && onlineNeed > 0) picks.push({ subject, mode: "オンライン", need: onlineNeed });
+    const needs = requestModeNeeds(want, got);
+    if (faceOk && needs.faceNeed > 0) picks.push({ subject, mode: "対面", need: needs.faceNeed });
+    if (onlineOk && needs.onlineNeed > 0) picks.push({ subject, mode: "オンライン", need: needs.onlineNeed });
   }
   if (!picks.length) {
     const matched = lines.find((line) => teacherNameMatches(line.teacher, teacher));
@@ -2805,6 +3111,99 @@ function commitSlotSuggestAdd(student, day, period) {
   saveAdd(lesson);
 }
 
+function commitSlotSuggestMove(lesson, day, period) {
+  const note = document.getElementById("move-note");
+  if (!canEdit() || !state.edit) {
+    note.textContent = "編集モードで移動してください";
+    return;
+  }
+  if (state.mode !== "teacher" || !state.name) {
+    note.textContent = "講師ページで移動してください";
+    return;
+  }
+  if (!lesson) {
+    note.textContent = "移動するコマがありません";
+    return;
+  }
+  const campus = resolveMoveCampus(lesson, day, period);
+  if (campus === null) {
+    note.textContent = moveProblem(lesson, day, period) || "そこには置けません";
+    return;
+  }
+  if (personLocked("teacher", lesson.teacher) || personLocked("student", lesson.student)) {
+    note.textContent = "ロック中の講師か生徒は移動できません";
+    return;
+  }
+  const fromDate = lesson.date;
+  const fromPeriod = lesson.period;
+  const beforeKey = lessonLockKey(lesson);
+  lesson.campus = campus;
+  lesson.date = day;
+  lesson.period = period;
+  retargetLessonLock(beforeKey, lesson);
+  slotHintPinned = null;
+  state.pick = null;
+  state.slot = null;
+  state.displace = null;
+  rebuildMaps();
+  renderPeople();
+  renderBoard();
+  note.textContent =
+    lesson.student + " を移動しました（" + fromPeriod + "限→" + period + "限）";
+  saveMove(lesson, fromDate, fromPeriod);
+}
+
+function appendSlotCandidateButtons(box, list, options) {
+  const allowClick = Boolean(options && options.allowClick);
+  const partTimeView = Boolean(options && options.partTimeView);
+  const kind = (options && options.kind) || "add";
+  const day = options && options.day;
+  const period = options && options.period;
+  list.forEach((item, index) => {
+    if (index) box.append(document.createTextNode("、"));
+    const detail = [item.subject, item.mode, item.campus].filter(Boolean).join("·");
+    const fromBit = item.fromLabel ? "←" + item.fromLabel : "";
+    const text =
+      item.name +
+      (item.short > 0 ? "(-" + item.short + ")" : "") +
+      (detail ? "·" + detail : "") +
+      fromBit;
+    const highlight = partTimeView && (item.short > 0 || item.impossible);
+    if (!item.placeable || !allowClick) {
+      const span = document.createElement("span");
+      span.className = highlight ? "slot-cand-impossible" : "slot-label";
+      span.textContent = text;
+      span.title = item.impossible
+        ? "希望と出勤の重なりが足りず、物理的に組み切れません"
+        : item.placeable
+          ? kind === "move"
+            ? "この枠へ移動できます（移動は編集ONで）"
+            : "この枠に入れられます（追加は編集ONで）"
+          : text;
+      box.append(span);
+      return;
+    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className =
+      "slot-cand" + (highlight ? " impossible" : "") + (kind === "move" ? " move" : "");
+    button.textContent = text;
+    button.title =
+      kind === "move"
+        ? "クリックで移動: " + (item.fromLabel || "") + " → この枠 · " + detail
+        : item.impossible
+          ? "空きが足りず組み切れない生徒 · クリックでこの枠には追加可: " + detail
+          : "クリックで追加: " + detail;
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (kind === "move") commitSlotSuggestMove(item.lesson, day, period);
+      else commitSlotSuggestAdd(item.name, day, period);
+    });
+    box.append(button);
+  });
+}
+
 function renderSlotCandidates(day, period) {
   const box = document.getElementById("slot-candidates");
   if (!box) return;
@@ -2813,8 +3212,10 @@ function renderSlotCandidates(day, period) {
     return;
   }
   const list = studentsWhoCanUseSlot(day, period);
+  const movers = lessonsWhoCanMoveToSlot(day, period);
   const label = day.slice(5).replace("-", "/") + " " + period + "限";
   const allowAdd = canAddFromSlotSuggest();
+  const allowMove = canMoveFromSlotSuggest();
   box.replaceChildren();
   const title = document.createElement("span");
   title.className = "slot-label";
@@ -2831,43 +3232,35 @@ function renderSlotCandidates(day, period) {
       : label + " に入れられる生徒: ";
   } else if (impossible.length) {
     title.textContent = label + " · 緑＝非常勤で空きが足りず組み切れない生徒: ";
+  } else if (movers.length) {
+    title.textContent = label + " に新規で入れられる生徒はいません";
   } else {
     title.textContent = label + " に入れられる生徒はいません";
   }
   box.append(title);
   if (list.length) {
-    list.forEach((item, index) => {
-      if (index) box.append(document.createTextNode("、"));
-      const detail = [item.subject, item.mode, item.campus].filter(Boolean).join("·");
-      const text =
-        item.name + (item.short > 0 ? "(-" + item.short + ")" : "") + (detail ? "·" + detail : "");
-      const highlight = partTimeView && (item.short > 0 || item.impossible);
-      // 追加できるのは編集ONのときだけ。閲覧は緑の名前表示のみ。
-      if (!item.placeable || !allowAdd) {
-        const span = document.createElement("span");
-        span.className = highlight ? "slot-cand-impossible" : "slot-label";
-        span.textContent = text;
-        span.title = item.impossible
-          ? "希望と出勤の重なりが足りず、物理的に組み切れません"
-          : item.placeable
-            ? "この枠に入れられます（追加は編集ONで）"
-            : text;
-        box.append(span);
-        return;
-      }
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "slot-cand" + (highlight ? " impossible" : "");
-      button.textContent = text;
-      button.title = item.impossible
-        ? "空きが足りず組み切れない生徒 · クリックでこの枠には追加可: " + detail
-        : "クリックで追加: " + detail;
-      button.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        commitSlotSuggestAdd(item.name, day, period);
-      });
-      box.append(button);
+    appendSlotCandidateButtons(box, list, {
+      allowClick: allowAdd,
+      partTimeView,
+      kind: "add",
+      day,
+      period,
+    });
+  }
+  if (movers.length) {
+    if (list.length) box.append(document.createElement("br"));
+    const moveTitle = document.createElement("span");
+    moveTitle.className = "slot-label";
+    moveTitle.textContent = allowMove
+      ? "移動できる生徒（青・クリックで移動）: "
+      : "移動できる生徒: ";
+    box.append(moveTitle);
+    appendSlotCandidateButtons(box, movers, {
+      allowClick: allowMove,
+      partTimeView: false,
+      kind: "move",
+      day,
+      period,
     });
   }
   box.hidden = false;
@@ -2891,19 +3284,54 @@ function refreshPinnedSlotCandidates() {
   renderSlotCandidates(slotHintPinned.day, slotHintPinned.period);
 }
 
+function clearSelectionHighlights(options) {
+  /** 選択・移動候補・空き候補・強調を外す。focus:false なら人物強調は残す。 */
+  const keepFocus = Boolean(options && options.focus === false);
+  let changed = false;
+  if (state.pick || state.slot || state.displace) {
+    state.pick = null;
+    state.slot = null;
+    state.displace = null;
+    changed = true;
+  }
+  if (slotHintPinned) {
+    slotHintPinned = null;
+    clearSlotCandidates();
+    changed = true;
+  }
+  if (!keepFocus && state.focus) {
+    state.focus = "";
+    changed = true;
+  }
+  if (changed) {
+    syncEditProps();
+    syncLockButtons();
+    renderBoard();
+  }
+  return changed;
+}
+
 function bindEmptySlotHint(cell, day, period, empty) {
   if (!empty) return;
   cell.addEventListener("click", (event) => {
     if (state.mode !== "teacher") return;
-    if (state.tool === "move" || state.tool === "copy" || state.tool === "add" || state.tool === "delete") {
+    // 移動・コピー・追加・退避先クリックは cell 側の配置処理へ回す
+    if (
+      state.edit &&
+      (state.displace ||
+        state.tool === "move" ||
+        state.tool === "copy" ||
+        state.tool === "add" ||
+        state.tool === "delete" ||
+        state.tool === "duty" ||
+        state.tool === "attend")
+    ) {
       return;
     }
-    if (state.displace) return;
     event.stopPropagation();
-    if (slotHintPinned && slotHintPinned.day === day && slotHintPinned.period === period) {
-      slotHintPinned = null;
-      clearSlotCandidates();
-      renderBoard();
+    // ハイライト外（空きマス）クリックで解除
+    if (state.pick || state.slot || state.displace || state.focus || slotHintPinned) {
+      clearSelectionHighlights();
       return;
     }
     showSlotCandidates(day, period);
@@ -2951,6 +3379,63 @@ function travelClashHit(lesson, field, person, day, period) {
     }
   }
   return null;
+}
+
+function withLessonCampus(lesson, campus, fn) {
+  const prev = lesson.campus;
+  lesson.campus = campus;
+  try {
+    return fn();
+  } finally {
+    lesson.campus = prev;
+  }
+}
+
+function neighborCampusesForMove(lesson, day, period) {
+  /** 置き先の隣コマにある講師の実施校舎。OL移動ではここへ寄せる。 */
+  const found = [];
+  if (!lesson || !lesson.teacher) return found;
+  for (const row of DATA) {
+    if (row === lesson || row.kind === "公休" || !row.period || !row.campus) continue;
+    if (row.teacher !== lesson.teacher || row.date !== day) continue;
+    if (Math.abs(row.period - period) !== 1) continue;
+    if (!found.includes(row.campus)) found.push(row.campus);
+  }
+  return found;
+}
+
+function onlineMoveCampusOptions(lesson, day, period) {
+  /** OLは新規追加と同様、隣校舎寄せ→現状→希望校舎→校舎なしの順で試す。 */
+  const options = [];
+  const push = (campus) => {
+    if (options.includes(campus)) return;
+    options.push(campus);
+  };
+  for (const campus of neighborCampusesForMove(lesson, day, period)) push(campus);
+  push(lesson.campus || "");
+  for (const campus of rankCampusesForSlot(lesson.teacher, lesson.student, lesson.subject, day, period)) {
+    push(campus);
+  }
+  push("");
+  return options;
+}
+
+function resolveMoveCampus(lesson, day, period) {
+  /** 置ける校舎。OLは校舎を付け替えて探る。置けなければ null。 */
+  if (!lesson) return null;
+  if (lesson.mode !== "オンライン") {
+    return moveProblem(lesson, day, period) ? null : lesson.campus || "";
+  }
+  for (const campus of onlineMoveCampusOptions(lesson, day, period)) {
+    if (!withLessonCampus(lesson, campus, () => moveProblem(lesson, day, period))) return campus;
+  }
+  return null;
+}
+
+function moveProblemFlexible(lesson, day, period) {
+  /** 移動候補判定。OLは別校舎へ寄せられれば不足にしない。 */
+  if (resolveMoveCampus(lesson, day, period) !== null) return "";
+  return moveProblem(lesson, day, period);
 }
 
 function travelClashReason(lesson, day, period) {
@@ -3129,7 +3614,7 @@ function saveDelete(lesson) {
   fetch("/delete", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(lessonSpec(lesson, lesson.date, lesson.period)),
+    body: JSON.stringify(lessonSpec(lesson, lesson.date, lesson.period || 0)),
   }).then((response) => {
     if (!response.ok) return response.json().then((body) => Promise.reject(new Error(body.reason || "保存できませんでした")));
     forgetDelete(lesson);
@@ -3149,6 +3634,88 @@ function saveDelete(lesson) {
   });
 }
 
+function findHoliday(teacher, day) {
+  return DATA.find((row) => row.kind === "公休" && row.teacher === teacher && row.date === day) || null;
+}
+
+function holidayMoveProblem(holiday, day) {
+  /** 公休を別日へ移せない理由。空なら移してよい。 */
+  if (!holiday || holiday.kind !== "公休") return "公休ではありません";
+  if (!holiday.teacher) return "講師がありません";
+  if (holiday.date === day) return "";
+  for (const row of DATA) {
+    if (row === holiday) continue;
+    if (row.kind === "公休" && row.teacher === holiday.teacher && row.date === day) {
+      return "その日はすでに公休です";
+    }
+    if (row.teacher === holiday.teacher && row.date === day && row.kind !== "公休" && row.period) {
+      return "その日に授業があるので公休にできません";
+    }
+  }
+  return "";
+}
+
+function commitDeleteHoliday(teacher, day) {
+  const note = document.getElementById("move-note");
+  if (!canEdit() || !state.edit || state.tool !== "delete") {
+    note.textContent = "削除するときは編集→削除を押してください";
+    return;
+  }
+  if (!window.confirm(teacher + " の " + label(day) + " 公休を削除しますか？")) return;
+  const holiday = findHoliday(teacher, day);
+  if (!holiday) {
+    note.textContent = "公休が見つかりません";
+    return;
+  }
+  const index = DATA.indexOf(holiday);
+  if (index < 0) {
+    note.textContent = "公休が見つかりません";
+    return;
+  }
+  DATA.splice(index, 1);
+  rebuildMaps();
+  renderPeople();
+  renderBoard();
+  saveDelete({
+    kind: "公休",
+    teacher,
+    student: "",
+    subject: "",
+    mode: "",
+    campus: "",
+    date: day,
+    period: 0,
+  });
+}
+
+function commitMoveHoliday(holiday, day) {
+  const note = document.getElementById("move-note");
+  if (!canEdit()) {
+    note.textContent = "編集権限がありません";
+    return;
+  }
+  if (!state.edit || state.tool !== "move") {
+    note.textContent = "移動するときは編集を押してください";
+    return;
+  }
+  const problem = holidayMoveProblem(holiday, day);
+  if (problem) {
+    note.textContent = problem;
+    return;
+  }
+  const fromDate = holiday.date;
+  holiday.date = day;
+  holiday.period = holiday.period || 0;
+  state.pick = null;
+  state.slot = null;
+  state.displace = null;
+  rebuildMaps();
+  renderPeople();
+  renderBoard();
+  note.textContent = holiday.teacher + " の公休を " + label(day) + " へ移動しました";
+  saveMove(holiday, fromDate, 0);
+}
+
 function commitMove(lesson, day, period) {
   const note = document.getElementById("move-note");
   if (!canEdit()) {
@@ -3159,14 +3726,15 @@ function commitMove(lesson, day, period) {
     note.textContent = "移動するときは編集を押してください";
     return;
   }
-  const problem = moveProblem(lesson, day, period);
-  if (problem) {
-    note.textContent = problem;
+  const campus = resolveMoveCampus(lesson, day, period);
+  if (campus === null) {
+    note.textContent = moveProblem(lesson, day, period) || "そこには置けません";
     return;
   }
   const fromDate = lesson.date;
   const fromPeriod = lesson.period;
   const beforeKey = lessonLockKey(lesson);
+  lesson.campus = campus;
   lesson.date = day;
   lesson.period = period;
   retargetLessonLock(beforeKey, lesson);
@@ -3237,7 +3805,7 @@ function displaceOptionCount(lesson) {
     if (holidays.has(day)) continue;
     for (let period = 1; period <= 8; period += 1) {
       if (lesson.date === day && lesson.period === period) continue;
-      if (!moveProblem(lesson, day, period)) count += 1;
+      if (resolveMoveCampus(lesson, day, period) !== null) count += 1;
     }
   }
   return count;
@@ -3245,19 +3813,21 @@ function displaceOptionCount(lesson) {
 function canDisplaceTo(day, period) {
   if (!state.edit || !state.displace) return false;
   if (state.displace.date === day && state.displace.period === period) return false;
-  return !moveProblem(state.displace, day, period);
+  return resolveMoveCampus(state.displace, day, period) !== null;
 }
 function commitDisplace(day, period) {
   const note = document.getElementById("move-note");
   const lesson = state.displace;
   if (!canEdit() || !state.edit || !lesson) return;
-  if (!canDisplaceTo(day, period)) {
+  const campus = resolveMoveCampus(lesson, day, period);
+  if (campus === null) {
     note.textContent = moveProblem(lesson, day, period) || "そこには退避できません";
     return;
   }
   const fromDate = lesson.date;
   const fromPeriod = lesson.period;
   const beforeKey = lessonLockKey(lesson);
+  lesson.campus = campus;
   lesson.date = day;
   lesson.period = period;
   retargetLessonLock(beforeKey, lesson);
@@ -3474,9 +4044,9 @@ function canDeleteTarget(item) {
 
 function bindDrop(cell, day, period) {
   cell.addEventListener("dragover", (event) => {
-    if (!canEdit() || !state.edit || state.tool !== "move" || !dragging || cell.querySelector(".card")) return;
+    if (!canEdit() || !state.edit || state.tool !== "move" || !dragging || cellHasLessonCard(cell)) return;
     event.preventDefault();
-    const problem = moveProblem(dragging, day, period);
+    const problem = moveProblemFlexible(dragging, day, period);
     cell.classList.toggle("drop-ok", !problem);
     cell.classList.toggle("drop-no", Boolean(problem));
     event.dataTransfer.dropEffect = problem ? "none" : "move";
@@ -3490,16 +4060,17 @@ function bindDrop(cell, day, period) {
     cell.classList.remove("drop-ok", "drop-no");
     const lesson = dragging;
     dragging = null;
-    if (!canEdit() || !state.edit || state.tool !== "move" || !lesson || cell.querySelector(".card")) return;
-    const problem = moveProblem(lesson, day, period);
+    if (!canEdit() || !state.edit || state.tool !== "move" || !lesson || cellHasLessonCard(cell)) return;
+    const campus = resolveMoveCampus(lesson, day, period);
     const note = document.getElementById("move-note");
-    if (problem) {
-      note.textContent = problem;
+    if (campus === null) {
+      note.textContent = moveProblem(lesson, day, period) || "そこには置けません";
       return;
     }
     const fromDate = lesson.date;
     const fromPeriod = lesson.period;
     const beforeKey = lessonLockKey(lesson);
+    lesson.campus = campus;
     lesson.date = day;
     lesson.period = period;
     retargetLessonLock(beforeKey, lesson);
@@ -3543,6 +4114,11 @@ function fillTravelMarker(cell) {
   card.className = "card travel";
   card.textContent = "移動";
   cell.append(card);
+}
+
+function cellHasLessonCard(cell) {
+  /** 「移動」印は空きマスの目印なので、授業カードとしては数えない。 */
+  return Boolean(cell && cell.querySelector(".card:not(.travel)"));
 }
 
 function fillCell(cell, items) {
@@ -3623,7 +4199,9 @@ function fillCell(cell, items) {
           dragMoved = false;
           return;
         }
-        if (state.edit && canEdit()) {
+        const focusHit = Boolean(focusName && state.focus && focusName === state.focus);
+        // 編集ツール中のみ移動・削除などを処理。強調ハイライト中のコマは遷移を優先
+        if (state.edit && canEdit() && !(focusHit && !state.tool)) {
           if (state.tool === "duty") {
             const slotItems = DATA.filter(
               (row) =>
@@ -3644,10 +4222,7 @@ function fillCell(cell, items) {
               document.getElementById("move-note").textContent = "このコマは変更できません";
               return;
             }
-            if (lessonLocked(item)) {
-              document.getElementById("move-note").textContent = lockReason(item);
-              return;
-            }
+            // ロック中でも選択可（鍵の付け外し用）。移動などは各ツール側で止める
             state.pick = state.pick === item ? null : item;
             state.slot = null;
             state.displace = null;
@@ -3708,8 +4283,13 @@ function fillCell(cell, items) {
             document.getElementById("move-note").textContent = lockReason(item);
             return;
           }
+          if (state.pick && state.pick.kind === "公休") {
+            document.getElementById("move-note").textContent =
+              "公休の移動中です。赤い日付へ移すか、公休をもう一度クリックで解除してください";
+            return;
+          }
           if (state.slot) {
-            const problem = moveProblem(item, state.slot.date, state.slot.period);
+            const problem = moveProblemFlexible(item, state.slot.date, state.slot.period);
             if (problem) {
               document.getElementById("move-note").textContent = problem;
               return;
@@ -3728,11 +4308,34 @@ function fillCell(cell, items) {
             renderBoard();
             return;
           }
+          // 赤枠の相手コマは入れ替え。講師画面でも can-swap 表示どおりに swap する。
+          if (canSwapWith(item)) {
+            commitSwap(state.pick, item);
+            return;
+          }
           if (state.mode === "teacher") {
             offerDisplaceOrReplace(item);
             return;
           }
-          commitSwap(state.pick, item);
+          document.getElementById("move-note").textContent =
+            swapProblem(state.pick, item) || "入れ替えできません";
+          return;
+        }
+        // 非編集: ハイライトせず、生徒名/講師名クリックで即ページ切替
+        if (!(state.edit && canEdit())) {
+          if (group) {
+            if (state.mode === "student" && item.teacher) showTeacher(item.teacher);
+            return;
+          }
+          if (!focusName) return;
+          if (state.mode === "teacher") showStudent(focusName, { clearFocus: true });
+          else showTeacher(focusName);
+          return;
+        }
+        // 編集ON時のみ強調ハイライト（2回目で遷移）
+        if (state.focus && !focusHit && !group) {
+          if (!confirmLeaveAttrIfNeeded(state.mode, state.name, "")) return;
+          clearSelectionHighlights();
           return;
         }
         if (group) {
@@ -3741,25 +4344,26 @@ function fillCell(cell, items) {
             else {
               if (!confirmLeaveAttrIfNeeded(state.mode, state.name, item.teacher || "")) return;
               state.focus = item.teacher || "";
+              state.pick = null;
+              state.slot = null;
+              state.displace = null;
               renderBoard();
             }
             return;
           }
           return;
         }
+        // ハイライト中のコマ → 生徒/講師ページへ
         if (state.focus === focusName) {
           if (state.mode === "teacher") showStudent(focusName, { clearFocus: true });
           else showTeacher(focusName);
           return;
         }
-        if (state.focus) {
-          if (!confirmLeaveAttrIfNeeded(state.mode, state.name, "")) return;
-          state.focus = "";
-          renderBoard();
-          return;
-        }
         if (!confirmLeaveAttrIfNeeded(state.mode, state.name, focusName)) return;
         state.focus = focusName;
+        state.pick = null;
+        state.slot = null;
+        state.displace = null;
         renderBoard();
       });
     }
@@ -3827,7 +4431,44 @@ function renderBoard() {
       const tag = document.createElement("span");
       tag.className = "tag";
       tag.textContent = "公休";
+      const holidayRow = state.mode === "teacher" && state.name ? findHoliday(state.name, day) : null;
+      if (canEdit() && state.edit && state.tool === "delete" && holidayRow) {
+        tag.classList.add("can-delete");
+        tag.title = "クリックで公休を削除";
+        tag.addEventListener("click", (event) => {
+          event.stopPropagation();
+          commitDeleteHoliday(state.name, day);
+        });
+      } else if (canEdit() && state.edit && state.tool === "move" && holidayRow) {
+        tag.classList.add("can-pick");
+        if (state.pick === holidayRow) tag.classList.add("picked");
+        tag.title = state.pick === holidayRow
+          ? "選択中。赤い日付をクリックして公休を移す"
+          : "クリックで公休を選択（別日へ移動）";
+        tag.addEventListener("click", (event) => {
+          event.stopPropagation();
+          state.pick = state.pick === holidayRow ? null : holidayRow;
+          state.slot = null;
+          state.displace = null;
+          renderBoard();
+        });
+      }
       dateCell.append(tag);
+    }
+    const pickingHoliday = Boolean(state.pick && state.pick.kind === "公休");
+    const canPlaceHoliday =
+      state.edit &&
+      state.tool === "move" &&
+      pickingHoliday &&
+      state.mode === "teacher" &&
+      !holidayMoveProblem(state.pick, day);
+    if (canPlaceHoliday) {
+      dateCell.classList.add("can-move");
+      dateCell.title = "クリックで公休をここに移動";
+      dateCell.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (state.pick && state.pick.kind === "公休") commitMoveHoliday(state.pick, day);
+      });
     }
     grid.append(dateCell);
     for (let period = 1; period <= 8; period += 1) {
@@ -3852,8 +4493,9 @@ function renderBoard() {
         !state.displace &&
         state.tool === "move" &&
         state.pick &&
+        state.pick.kind !== "公休" &&
         !items.length &&
-        !moveProblem(state.pick, day, period);
+        !moveProblemFlexible(state.pick, day, period);
       const canPlaceCopy =
         state.edit &&
         !state.displace &&
@@ -3940,15 +4582,22 @@ function renderBoard() {
           commitAttendCycle(day, period);
           return;
         }
-        if (cell.querySelector(".card")) return;
+        if (cellHasLessonCard(cell)) return;
         if (state.displace) {
           event.stopPropagation();
-          commitDisplace(day, period);
+          if (canDisplaceTo(day, period)) commitDisplace(day, period);
+          else clearSelectionHighlights({ focus: false });
           return;
         }
         if (state.tool === "move" && state.pick) {
           event.stopPropagation();
-          commitMove(state.pick, day, period);
+          if (state.pick.kind === "公休") {
+            document.getElementById("move-note").textContent =
+              "公休は左の日付（赤い枠）をクリックして移してください";
+            return;
+          }
+          if (!moveProblemFlexible(state.pick, day, period)) commitMove(state.pick, day, period);
+          else clearSelectionHighlights({ focus: false });
           return;
         }
         if (state.tool === "move" && !state.pick) {
@@ -3960,12 +4609,21 @@ function renderBoard() {
         }
         if (state.tool === "copy" && state.pick) {
           event.stopPropagation();
-          commitCopy(day, period);
+          const draft = draftLessonAt(state.pick, day, period);
+          if (!placementProblem(draft)) commitCopy(day, period);
+          else clearSelectionHighlights({ focus: false });
           return;
         }
         if (state.tool === "add") {
           event.stopPropagation();
-          commitAdd(day, period);
+          const draft = addDraftLesson();
+          if (draft && !placementProblem(draftLessonAt(draft, day, period))) commitAdd(day, period);
+          else clearSelectionHighlights({ focus: false });
+          return;
+        }
+        if (state.pick || state.slot) {
+          event.stopPropagation();
+          clearSelectionHighlights({ focus: false });
         }
       });
       grid.append(cell);
@@ -4000,6 +4658,7 @@ function renderBoard() {
   syncAttrOpen();
   renderRequest();
   syncStudentMessage();
+  syncTeacherMessage();
   refreshPinnedSlotCandidates();
 }
 
@@ -4053,12 +4712,65 @@ function confirmLeaveAttrIfNeeded(mode, name, focus) {
   closeAttrPanel();
   return true;
 }
+function attrCapLabel(value) {
+  const text = value === 0 || value ? String(value) : "";
+  return text || "未記入";
+}
+function ngSubjectShort(subject) {
+  const base = baseSubject(subject) || String(subject || "").trim();
+  if (!base) return "";
+  return base.charAt(0);
+}
+function ngSubjectsLabel(subjects) {
+  const list = Array.isArray(subjects) ? subjects.filter(Boolean) : [];
+  if (!list.length) return "";
+  const order = new Map(SUBJECTS.map((name, index) => [name, index]));
+  const sorted = [...list].sort((left, right) => {
+    const a = baseSubject(left) || left;
+    const b = baseSubject(right) || right;
+    return (order.has(a) ? order.get(a) : 99) - (order.has(b) ? order.get(b) : 99);
+  });
+  const shorts = sorted.map(ngSubjectShort).filter(Boolean);
+  return shorts.length ? "連NG " + shorts.join("") : "";
+}
+function syncAttrCaps() {
+  const box = document.getElementById("attr-caps");
+  if (!box) return;
+  const target = attrTargetStudent();
+  if (!target) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  const data = studentAttrsFor(target) || {};
+  const attendance = ATTR_ATTENDANCE.includes(data.attendance)
+    ? data.attendance
+    : data.attendance
+      ? String(data.attendance)
+      : "ほどほど";
+  const shift = String(data.allowShift || "").trim();
+  const delta = String(data.countDelta || "").replace(/\s+/g, "");
+  const shiftDelta = shift || delta ? shift + delta : "";
+  const ngLabel = ngSubjectsLabel(data.ngSubjects || []);
+  box.hidden = false;
+  box.textContent =
+    "連続上限 " +
+    attrCapLabel(data.maxConsecutive) +
+    " · 1日上限 " +
+    attrCapLabel(data.maxPerDay) +
+    " · " +
+    attendance +
+    (shiftDelta ? " · " + shiftDelta : "") +
+    (ngLabel ? " · " + ngLabel : "");
+  box.title = target + " の連続上限・1日上限・通塾頻度・前後倒し・コマ増減・連コマNG";
+}
 function syncAttrOpen() {
   const button = document.getElementById("attr-open");
   const target = attrTargetStudent();
   const show = Boolean(target && canEditAttrs(target));
   button.hidden = !show;
   button.textContent = target ? target + " の属性を編集" : "属性を編集";
+  syncAttrCaps();
   // 別の生徒へ移ったら属性編集は閉じる（前の生徒のフォームが残らないように）
   if (!document.getElementById("attr-panel").hidden && attrStudent !== target) {
     closeAttrPanel();
@@ -4305,6 +5017,7 @@ function saveAttrs() {
 
 function canSwapWith(item) {
   if (!state.edit || state.tool !== "move" || !state.pick || state.pick === item) return false;
+  if (state.pick.kind === "公休") return false;
   if (item.kind !== "非常勤個別" && item.kind !== "常勤個別") return false;
   return !swapProblem(state.pick, item);
 }
@@ -4314,7 +5027,7 @@ function canFillSlot(item) {
   if (item.kind !== "非常勤個別" && item.kind !== "常勤個別") return false;
   if (lessonLocked(item)) return false;
   if (item.date === state.slot.date && item.period === state.slot.period) return false;
-  return !moveProblem(item, state.slot.date, state.slot.period);
+  return !moveProblemFlexible(item, state.slot.date, state.slot.period);
 }
 
 function subjectChoices(current) {
@@ -4461,10 +5174,10 @@ function editNote() {
     return lessonLabel(state.displace) + " の退避先（青枠）をクリックしてください。退避後、空いた赤枠へ置けます";
   }
   if (!state.tool) {
-    if (!state.pick) return "授業をクリックしてハイライトすると、科目・形態・校舎を変えられます";
+    if (!state.pick) return "";
     const who = state.pick.student || state.pick.teacher;
     const subject = state.pick.subject || "授業";
-    return who + " の " + subject + " をハイライト中。右のリストで科目・形態・校舎を変えられます";
+    return who + " の " + subject + "。右のリストで科目・形態・校舎を変えられます";
   }
   if (state.tool === "duty") {
     return "灰色＝勤務不可→クリックで出勤可。白い空枠→勤務不可。授業がある枠は確認のうえ削除して勤務不可にします";
@@ -4473,7 +5186,7 @@ function editNote() {
     return "クリックで通塾を切替: 空き（対面可）→ OLのみ（▴）→ 灰色（不可）→ 空き…。生徒アンケート最新行を更新します";
   }
   if (state.tool === "delete") {
-    if (!state.pick) return "削除する授業の" + nameWord + "をクリックしてハイライトしてください";
+    if (!state.pick) return "";
     return "赤枠の授業をもう一度クリックすると、確認のうえ削除します";
   }
   if (state.tool === "add") {
@@ -4484,7 +5197,7 @@ function editNote() {
     return "赤枠の空きコマをクリックすると、そこに追加します";
   }
   if (state.tool === "copy") {
-    if (!state.pick) return "コピーする授業の" + nameWord + "をクリックしてハイライトしてください";
+    if (!state.pick) return "";
     const who = state.pick.student || state.pick.teacher;
     const subject = state.pick.subject || "授業";
     if (state.mode === "teacher") {
@@ -4501,15 +5214,16 @@ function editNote() {
     const label = state.slot.date.slice(5).replace("-", "/") + " " + state.slot.period + "限";
     return label + " の空きコマを選んでいます。赤枠の" + nameWord + "をクリックすると、そこに移動します";
   }
-  if (!state.pick) {
-    return "移動する授業の" + nameWord + "をクリックしてハイライトしてください";
+  if (!state.pick) return "";
+  if (state.pick.kind === "公休") {
+    return (state.pick.teacher || "講師") + " の公休。赤い日付をクリックすると、その日へ移動します";
   }
   const who = state.pick.student || state.pick.teacher;
   const subject = state.pick.subject || "授業";
   if (state.mode === "teacher") {
-    return who + " の " + subject + " をハイライト中。赤枠へ移動、または他の生徒のコマで入れ替えできます";
+    return who + " の " + subject + "。赤枠へ移動、または他の生徒のコマで入れ替えできます";
   }
-  return who + " の " + subject + " をハイライト中。赤枠の空きコマをクリックすると移動します";
+  return who + " の " + subject + "。赤枠の空きコマをクリックすると移動します";
 }
 function teacherNameList() {
   const names = new Set(ROSTER.teachers || []);
@@ -4779,6 +5493,28 @@ function applyDutyPayload(duty) {
   if (!CLOSED.teachers) CLOSED.teachers = {};
   CLOSED.teachers[name] = Array.isArray(duty.closed) ? duty.closed.slice() : [];
 }
+function mergeDutySlot(teacher, day, period, code, duty) {
+  /** サーバ応答を反映しつつ、連打中の他枠の画面値は潰さない。 */
+  const key = day + "|" + period;
+  if (!CODES.teachers) CODES.teachers = {};
+  if (!CODES.teachers[teacher]) CODES.teachers[teacher] = {};
+  if (duty && duty.codes) {
+    for (const [slot, value] of Object.entries(duty.codes)) {
+      if (slot === key) continue;
+      if (CODES.teachers[teacher][slot] === undefined) CODES.teachers[teacher][slot] = value;
+    }
+  }
+  CODES.teachers[teacher][key] = code;
+  const closed = new Set(CLOSED.teachers[teacher] || []);
+  if (code === 0) closed.add(key);
+  else closed.delete(key);
+  if (duty && Array.isArray(duty.closed)) {
+    for (const slot of duty.closed) {
+      if (slot !== key) closed.add(slot);
+    }
+  }
+  CLOSED.teachers[teacher] = [...closed];
+}
 function saveTeacherDuty(day, period, code, deleteLessons, removedLessons) {
   const generation = ++saveGeneration;
   const note = document.getElementById("move-note");
@@ -4801,19 +5537,23 @@ function saveTeacherDuty(day, period, code, deleteLessons, removedLessons) {
     .then((response) => response.json().then((body) => ({ ok: response.ok, body })))
     .then(({ ok, body }) => {
       if (!ok) return Promise.reject(new Error((body && body.reason) || "保存できませんでした"));
-      if (body && body.duty) applyDutyPayload(body.duty);
-      if (generation === saveGeneration) {
-        note.textContent =
-          code === 1 ? "出勤可能にしました（アンケート最新行を更新）" : "勤務不可にしました（アンケート最新行を更新）";
+      // 連打時は古い応答で新しい変更を潰さない
+      if (generation !== saveGeneration) return;
+      if (body && body.duty) {
+        mergeDutySlot(teacher, day, period, code, body.duty);
       }
+      note.textContent =
+        code === 1 ? "出勤可能にしました（アンケート最新行を更新）" : "勤務不可にしました（アンケート最新行を更新）";
     })
     .catch((error) => {
       if (error instanceof TypeError) {
-        note.textContent = "画面上では変更しました。保存サーバーが止まっているので、再読み込みすると戻ります。";
+        if (generation === saveGeneration) {
+          note.textContent = "画面上では変更しました。保存サーバーが止まっているので、再読み込みすると戻ります。";
+        }
         return;
       }
       if (generation !== saveGeneration) return;
-      // 失敗したら画面を巻き戻す
+      // 失敗したらこの枠だけ巻き戻す（他枠の連打分は残す）
       if (Array.isArray(removedLessons) && removedLessons.length) {
         for (const lesson of removedLessons) DATA.push(lesson);
       }
@@ -4890,6 +5630,28 @@ function applyAttendPayload(attend) {
   if (!CLOSED.students) CLOSED.students = {};
   CLOSED.students[name] = Array.isArray(attend.closed) ? attend.closed.slice() : [];
 }
+function mergeAttendSlot(student, day, period, code, attend) {
+  /** サーバ応答を反映しつつ、連打中の他枠の画面値は潰さない。 */
+  const key = day + "|" + period;
+  if (!CODES.students) CODES.students = {};
+  if (!CODES.students[student]) CODES.students[student] = {};
+  if (attend && attend.codes) {
+    for (const [slot, value] of Object.entries(attend.codes)) {
+      if (slot === key) continue;
+      if (CODES.students[student][slot] === undefined) CODES.students[student][slot] = value;
+    }
+  }
+  CODES.students[student][key] = code;
+  const closed = new Set(CLOSED.students[student] || []);
+  if (code === 0) closed.add(key);
+  else closed.delete(key);
+  if (attend && Array.isArray(attend.closed)) {
+    for (const slot of attend.closed) {
+      if (slot !== key) closed.add(slot);
+    }
+  }
+  CLOSED.students[student] = [...closed];
+}
 function saveStudentAttend(day, period, code, previousCode) {
   const generation = ++saveGeneration;
   const note = document.getElementById("move-note");
@@ -4905,15 +5667,19 @@ function saveStudentAttend(day, period, code, previousCode) {
     .then((response) => response.json().then((body) => ({ ok: response.ok, body })))
     .then(({ ok, body }) => {
       if (!ok) return Promise.reject(new Error((body && body.reason) || "保存できませんでした"));
-      if (body && body.attend) applyAttendPayload(body.attend);
-      if (generation === saveGeneration) {
-        const label = code === 1 ? "対面可の空き" : code === 2 ? "OLのみ可" : "通塾不可";
-        note.textContent = label + "にしました（アンケート最新行を更新）";
+      // 連打時は古い応答で新しい変更を潰さない
+      if (generation !== saveGeneration) return;
+      if (body && body.attend) {
+        mergeAttendSlot(student, day, period, code, body.attend);
       }
+      const label = code === 1 ? "対面可の空き" : code === 2 ? "OLのみ可" : "通塾不可";
+      note.textContent = label + "にしました（アンケート最新行を更新）";
     })
     .catch((error) => {
       if (error instanceof TypeError) {
-        note.textContent = "画面上では変更しました。保存サーバーが止まっているので、再読み込みすると戻ります。";
+        if (generation === saveGeneration) {
+          note.textContent = "画面上では変更しました。保存サーバーが止まっているので、再読み込みすると戻ります。";
+        }
         return;
       }
       if (generation !== saveGeneration) return;
@@ -5097,6 +5863,22 @@ function peopleShortTeacher() {
   const list = peopleShortTeachers();
   return list.length === 1 ? list[0] : "";
 }
+function requestModeNeeds(want, got) {
+  /** 対面希望をOLで埋めた分などは合計で足りれば不足にしない。 */
+  const wantFace = Number(want && want.face) || 0;
+  const wantOl = Number(want && want.online) || 0;
+  const gotFace = Number(got && got.face) || 0;
+  const gotOl = Number(got && got.online) || 0;
+  const wantTotal = wantFace + wantOl;
+  const gotTotal = gotFace + gotOl;
+  const totalNeed = Math.max(0, wantTotal - gotTotal);
+  let faceNeed = Math.min(Math.max(0, wantFace - gotFace), totalNeed);
+  let onlineNeed = Math.min(Math.max(0, wantOl - gotOl), totalNeed);
+  if (faceNeed + onlineNeed > totalNeed) {
+    onlineNeed = Math.max(0, totalNeed - faceNeed);
+  }
+  return { faceNeed, onlineNeed, totalNeed, wantTotal, gotTotal, wantFace, wantOl, gotFace, gotOl };
+}
 function studentShortCount(student, teacher) {
   const lines = REQUESTS[student] || [];
   if (!lines.length) return 0;
@@ -5110,8 +5892,7 @@ function studentShortCount(student, teacher) {
   for (const want of lines) {
     if (filter.length && !filter.some((name) => teacherNameMatches(want.teacher, name))) continue;
     const got = placedMap.get(requestLineKey(want)) || { face: 0, online: 0 };
-    short += Math.max(0, (want.face || 0) - (got.face || 0));
-    short += Math.max(0, (want.online || 0) - (got.online || 0));
+    short += requestModeNeeds(want, got).totalNeed;
   }
   return short;
 }
@@ -5121,7 +5902,7 @@ function studentHasShortLessons(student, teacher) {
 function requestLineKey(line) {
   return (line.subject || "") + "|" + (line.teacher || "");
 }
-function appendModeCount(parent, label, actual, wanted) {
+function appendModeCount(parent, label, actual, wanted, options) {
   const have = actual || 0;
   if (wanted == null) {
     if (!have) return;
@@ -5133,7 +5914,8 @@ function appendModeCount(parent, label, actual, wanted) {
   parent.append(document.createTextNode("　"));
   const num = document.createElement("span");
   num.textContent = label + have + "コマ";
-  if (have < need) num.className = "count-short";
+  const totalOk = Boolean(options && options.totalOk);
+  if (have < need && !totalOk) num.className = "count-short";
   else if (have > need) num.className = "count-over";
   parent.append(num);
 }
@@ -5213,18 +5995,27 @@ function appendRequestBits(box, line, wanted, student) {
   if (wanted == null) {
     appendOutsideSurveyTeachers(cell, student || "", line.subject || "", line.teacher || "");
   }
-  appendModeCount(cell, "対面", line.face, wanted ? wanted.face : null);
-  appendModeCount(cell, "OL", line.online, wanted ? wanted.online : null);
+  const totalOk = wanted
+    ? requestModeNeeds(wanted, line).totalNeed <= 0
+    : false;
+  appendModeCount(cell, "対面", line.face, wanted ? wanted.face : null, { totalOk });
+  appendModeCount(cell, "OL", line.online, wanted ? wanted.online : null, { totalOk });
   box.append(cell);
 }
-function surveyMessageOf(name) {
-  if (!name) return "";
-  if (STUDENT_MESSAGES[name]) return STUDENT_MESSAGES[name];
+function messageFromBag(bag, name) {
+  if (!name || !bag) return "";
+  if (bag[name]) return bag[name];
   const compact = compactName(name);
-  for (const [key, text] of Object.entries(STUDENT_MESSAGES)) {
+  for (const [key, text] of Object.entries(bag)) {
     if (compactName(key) === compact) return text;
   }
   return "";
+}
+function surveyMessageOf(name) {
+  return messageFromBag(STUDENT_MESSAGES, name);
+}
+function teacherSurveyMessageOf(name) {
+  return messageFromBag(TEACHER_MESSAGES, name);
 }
 function formatSurveyMessage(text) {
   return String(text || "")
@@ -5240,6 +6031,23 @@ function syncStudentMessage() {
     return;
   }
   const text = formatSurveyMessage(surveyMessageOf(state.name));
+  if (!text) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  box.textContent = text;
+}
+function syncTeacherMessage() {
+  const box = document.getElementById("teacher-message");
+  if (!box) return;
+  if (state.mode !== "teacher" || !state.name) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  const text = formatSurveyMessage(teacherSurveyMessageOf(state.name));
   if (!text) {
     box.hidden = true;
     box.textContent = "";
@@ -5355,17 +6163,13 @@ document.getElementById("clear-focus").addEventListener("click", () => {
   renderBoard();
 });
 document.body.addEventListener("click", () => {
-  if (state.edit) {
-    if (!state.pick && !state.slot && !state.displace) return;
-    state.pick = null;
-    state.slot = null;
-    state.displace = null;
-    renderBoard();
-    return;
+  clearSelectionHighlights();
+});
+document.getElementById("board").addEventListener("click", (event) => {
+  // マスやカード以外（余白）をクリックしたらハイライト解除
+  if (event.target === event.currentTarget || event.target.classList.contains("grid")) {
+    clearSelectionHighlights();
   }
-  if (!state.focus) return;
-  state.focus = "";
-  renderBoard();
 });
 document.getElementById("edit-tools") && document.querySelector(".edit-tools").addEventListener("click", (event) => {
   event.stopPropagation();
@@ -5507,7 +6311,7 @@ document.getElementById("save-as").addEventListener("click", () => {
 document.getElementById("lock-lesson").addEventListener("click", (event) => {
   event.stopPropagation();
   const note = document.getElementById("move-note");
-  if (!canEdit() || !state.edit) return;
+  if (!canEdit()) return;
   if (!state.pick || (state.pick.kind !== "非常勤個別" && state.pick.kind !== "常勤個別")) {
     note.textContent = "ロックするコマを先に選んでください";
     return;
@@ -5522,7 +6326,7 @@ document.getElementById("lock-lesson").addEventListener("click", (event) => {
 document.getElementById("lock-subject").addEventListener("click", (event) => {
   event.stopPropagation();
   const note = document.getElementById("move-note");
-  if (!canEdit() || !state.edit) return;
+  if (!canEdit()) return;
   if (!state.pick || !state.name) {
     note.textContent = "ロックする科目のコマを先に選んでください";
     return;
@@ -5541,7 +6345,8 @@ document.getElementById("lock-subject").addEventListener("click", (event) => {
 });
 document.getElementById("lock-all").addEventListener("click", (event) => {
   event.stopPropagation();
-  if (!canEdit() || !state.edit || !state.name) return;
+  if (!canEdit() || !state.name) return;
+  // 講師allは teachers のみ、生徒allは students のみ。相手側のロックは消さない
   const bag = state.mode === "teacher" ? locks.teachers : locks.students;
   if (bag.has(state.name)) bag.delete(state.name);
   else bag.add(state.name);
@@ -5592,6 +6397,7 @@ if (courseStart) {
   renderPeople();
   renderBoard();
   refreshCodesFromServer();
+  refreshLocksFromServer();
 } else {
   document.getElementById("range").textContent = "表示できる授業がありません";
 }

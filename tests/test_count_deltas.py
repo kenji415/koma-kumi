@@ -1,5 +1,11 @@
-from koma.count_deltas import CountDelta, apply_count_deltas, parse_count_deltas
-from koma.model import Contract, FaceStatus, Mode, Student
+from koma.count_deltas import (
+    CountDelta,
+    apply_count_deltas,
+    apply_refill_count_boosts,
+    parse_count_deltas,
+)
+from koma.model import Contract, Course, FaceStatus, Mode, Student, Survey
+from datetime import date
 
 
 def _student_with_math_kokugo() -> Student:
@@ -54,7 +60,7 @@ def test_parse_count_deltas_reads_plus_minus_and_each():
     )
 
 
-def test_apply_adds_only_and_keeps_minus_as_note():
+def test_apply_minus_holds_for_refill_then_restores():
     student = _student_with_math_kokugo()
     warnings: list[str] = []
     apply_count_deltas(
@@ -68,8 +74,20 @@ def test_apply_adds_only_and_keeps_minus_as_note():
         row=2,
     )
     by_key = {(c.subject, c.mode): c.count for c in student.contracts}
-    # 算数: 元4に各+1 → 5（マイナスは反映しない）
-    assert by_key[("算数", Mode.FACE)] + by_key[("算数", Mode.ONLINE)] == 5
+    # 算数: 元4 -1 → 3、そのあと各+1 → 4（本組用）
+    assert by_key[("算数", Mode.FACE)] + by_key[("算数", Mode.ONLINE)] == 4
     # 国語: 元2 +2 +各1 → 5
     assert by_key[("国語", Mode.FACE)] == 5
-    assert any("減らさず" in warning for warning in warnings)
+    assert student.refill_count_boosts.get("算数") == 1
+    assert any("再埋め" in warning for warning in warnings)
+
+    survey = Survey(
+        course=Course("冬期", date(2026, 12, 25), date(2026, 12, 26), 0),
+        students=[student],
+        teachers=[],
+    )
+    notes = apply_refill_count_boosts(survey)
+    assert any("算数+1" in note for note in notes)
+    by_key = {(c.subject, c.mode): c.count for c in student.contracts}
+    assert by_key[("算数", Mode.FACE)] + by_key[("算数", Mode.ONLINE)] == 5
+    assert student.refill_count_boosts == {}

@@ -469,7 +469,8 @@ def _attach_part_time_availability(
     headers = _header_map(worksheet, max_row=1)
     date_headers = [name for name in headers if name.startswith("d_")]
     campus_columns = campus_columns_from_headers(headers)
-    rows_by_name: dict[str, tuple[int, int, dict[Slot, int], tuple[str, ...]]] = {}
+    message_col = headers.get("message")
+    rows_by_name: dict[str, tuple[int, int, dict[Slot, int], tuple[str, ...], str]] = {}
     for row in range(2, worksheet.max_row + 1):
         raw_id = _cell(worksheet, row, headers["id"])
         raw_name = _cell(worksheet, row, headers["teacher_name"])
@@ -490,14 +491,17 @@ def _attach_part_time_availability(
             for campus, column in campus_columns
             if _as_int(_cell(worksheet, row, column)) == 1
         )
+        message = ""
+        if message_col is not None:
+            message = str(_cell(worksheet, row, message_col) or "").strip()
         previous = rows_by_name.get(name)
         if previous is not None:
             warnings.append(f"非常勤アンケート: {name} が複数行あります。id が大きい行を使います")
             if source_id < previous[0]:
                 continue
-        rows_by_name[name] = (source_id, row, availability, campuses)
+        rows_by_name[name] = (source_id, row, availability, campuses, message)
 
-    for name, (source_id, _row, availability, campuses) in rows_by_name.items():
+    for name, (source_id, _row, availability, campuses, message) in rows_by_name.items():
         matched, ambiguous = _match_teacher(name, teachers)
         if ambiguous:
             warnings.append(f"非常勤アンケート: {name} が名簿の複数講師に一致します")
@@ -513,6 +517,7 @@ def _attach_part_time_availability(
         matched.availability = availability
         matched.survey_campuses = campuses
         matched.source_id = source_id
+        matched.message = message
 
 
 def _load_students(
@@ -720,7 +725,12 @@ def _load_student_limits(
             if _preference_filled(raw_delta):
                 from koma.count_deltas import parse_count_deltas
 
-                count_deltas[name] = (row, parse_count_deltas(raw_delta, row, warnings))
+                raw_text = str(raw_delta).strip()
+                count_deltas[name] = (
+                    row,
+                    parse_count_deltas(raw_delta, row, warnings),
+                    raw_text,
+                )
     base = _materialize_limits(default_input) if default_input is not None else StudentLimits()
     if default_input is not None:
         warnings.append(
@@ -800,7 +810,7 @@ def _load_student_limits(
             if student is None:
                 continue
             mark_outside_teacher_requests(student, by_subject, teachers)
-        # 現状の担当 → 複数担当の内訳 → コマ増減（プラスのみ反映）
+        # 現状の担当 → 複数担当の内訳 → コマ増減（プラスは即反映、マイナスは本組外し・再埋め保留）
         for name, (row, by_subject) in current_teachers.items():
             student = _lookup_student(name)
             if student is None:
@@ -811,10 +821,11 @@ def _load_student_limits(
             if student is None:
                 continue
             _apply_multi_teacher_assignments(student, by_subject, teachers, warnings, row=row)
-        for name, (row, deltas) in count_deltas.items():
+        for name, (row, deltas, raw_text) in count_deltas.items():
             student = _lookup_student(name)
             if student is None:
                 continue
+            student.attr_form = {**student.attr_form, "countDelta": raw_text}
             apply_count_deltas(student, deltas, warnings, row=row)
         # 按分・増減のあと、現状の担当の校舎／OL指定を契約へ再反映する
         for name, (row, by_subject) in current_teachers.items():

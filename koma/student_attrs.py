@@ -61,6 +61,7 @@ def attrs_payload(survey: Survey) -> dict[str, dict]:
             # 通塾頻度だけ未入力でもほどほどを出しておく
             "attendance": form.get("attendance") or _attendance_label(limits.attendance),
             "allowShift": form.get("allowShift", ""),
+            "countDelta": form.get("countDelta", ""),
             "notes": student.attr_notes or "",
             "aloneNgTeachers": alone,
             "complete": bool(student.attrs_complete),
@@ -405,6 +406,7 @@ def apply_saved_attrs_to_survey(
     student = student_from_survey(survey, student_name)
     if student is None:
         return
+    kept_delta = str((student.attr_form or {}).get("countDelta") or "").strip()
     student.attr_form = {
         "maxConsecutive": str(raw.get("maxConsecutive") or "").strip(),
         "maxPerDay": str(raw.get("maxPerDay") or "").strip(),
@@ -413,6 +415,7 @@ def apply_saved_attrs_to_survey(
         "maxGap": str(raw.get("maxGap") or "").strip(),
         "attendance": str(raw.get("attendance") or "").strip() or "ほどほど",
         "allowShift": str(raw.get("allowShift") or "").strip(),
+        "countDelta": kept_delta,
     }
     student.attrs_complete = str(values.get("入力完了") or "") == "済"
     student.attr_notes = str(values.get("注意事項") or "").strip()
