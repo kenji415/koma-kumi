@@ -980,6 +980,7 @@ _PAGE = """<!DOCTYPE html>
     <div class="legend">
       <div class="edit-tools" id="edit-tools">
         <button type="button" id="edit-toggle">編集</button>
+        <button type="button" id="timetable-copy" hidden>時間割コピー</button>
         <button type="button" id="edit-move" hidden>移動</button>
         <button type="button" id="edit-copy" hidden>コピー</button>
         <button type="button" id="edit-delete" hidden>削除</button>
@@ -1259,6 +1260,7 @@ function syncLoginUi() {
   }
   syncDutyToolVisibility();
   syncAttendToolVisibility();
+  syncTimetableCopyVisibility();
   syncLockButtons();
 }
 function syncDutyToolVisibility() {
@@ -1605,11 +1607,17 @@ function keepEditAfterViewChange() {
   syncClearTeacherPickButton();
   syncDutyToolVisibility();
   syncAttendToolVisibility();
+  syncTimetableCopyVisibility();
   syncPersonNav();
   if (state.tool === "add") prepareAddPanel();
   syncAddPanel();
   syncEditProps();
   syncLockButtons();
+}
+function syncTimetableCopyVisibility() {
+  const button = document.getElementById("timetable-copy");
+  if (!button) return;
+  button.hidden = !(state.mode === "teacher" && state.name);
 }
 function syncPersonNav() {
   const studentMode = state.mode === "student";
@@ -2371,6 +2379,7 @@ function renderPeople() {
       state.slot = null;
       state.displace = null;
       if (state.tool === "add") prepareAddPanel();
+      syncTimetableCopyVisibility();
       renderPeople();
       renderBoard();
     });
@@ -2434,6 +2443,7 @@ function stepPerson(delta) {
   state.slot = null;
   state.displace = null;
   if (state.tool === "add") prepareAddPanel();
+  syncTimetableCopyVisibility();
   renderPeople();
   renderBoard();
 }
@@ -6161,6 +6171,7 @@ document.getElementById("who").addEventListener("change", (event) => {
   state.slot = null;
   state.displace = null;
   if (state.tool === "add") prepareAddPanel();
+  syncTimetableCopyVisibility();
   renderPeople();
   renderBoard();
 });
@@ -6365,6 +6376,86 @@ document.getElementById("lock-all").addEventListener("click", (event) => {
   renderBoard();
 });
 document.getElementById("print").addEventListener("click", () => window.print());
+function sheetPersonName(name) {
+  return String(name || "").replace(/ /g, "　");
+}
+function sheetLessonMode(mode) {
+  const text = String(mode || "");
+  if (text === "オンライン" || text === "OL" || text === "オンラインのみ") return "OL";
+  return text || "対面";
+}
+function sheetLessonCampus(campus) {
+  const text = String(campus || "").trim();
+  if (!text) return "";
+  if (text === "四谷" || text === "四谷本部校") return "四谷校";
+  if (text.endsWith("校")) return text;
+  return text + "校";
+}
+function sheetLessonDate(iso) {
+  return String(iso || "").replace(/-/g, "/");
+}
+function teacherTimetableSheetRows(teacherName) {
+  const rows = (teacherEntries.get(teacherName) || [])
+    .filter((row) => row && row.student && row.subject && row.period && !isGroupLesson(row) && row.kind !== "公休")
+    .slice()
+    .sort((a, b) => {
+      if (a.date !== b.date) return String(a.date).localeCompare(String(b.date));
+      return Number(a.period) - Number(b.period);
+    });
+  return rows.map((row) =>
+    [
+      sheetPersonName(row.student),
+      "",
+      sheetLessonDate(row.date),
+      "",
+      String(row.period),
+      "P",
+      sheetPersonName(row.teacher || teacherName),
+      row.subject || "",
+      sheetLessonMode(row.mode),
+      sheetLessonCampus(row.campus),
+      "",
+      "",
+    ].join("\\t")
+  );
+}
+function copyTeacherTimetableSheet() {
+  if (state.mode !== "teacher" || !state.name) {
+    window.alert("講師を選んでから押してください");
+    return;
+  }
+  const lines = teacherTimetableSheetRows(state.name);
+  if (!lines.length) {
+    window.alert("この講師のコマがありません");
+    return;
+  }
+  const text = lines.join("\\n");
+  const done = () => window.alert(lines.length + "件をコピーしました。スプレッドシートに貼り付けてください");
+  const fail = () => window.alert("コピーできませんでした。ブラウザの権限を確認してください");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(fail);
+    return;
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.left = "-9999px";
+  document.body.appendChild(area);
+  area.select();
+  try {
+    if (document.execCommand("copy")) done();
+    else fail();
+  } catch (error) {
+    fail();
+  }
+  document.body.removeChild(area);
+}
+document.getElementById("timetable-copy").addEventListener("click", (event) => {
+  event.stopPropagation();
+  copyTeacherTimetableSheet();
+});
+syncTimetableCopyVisibility();
 function refreshStudentAttrs() {
   return fetch("/attrs")
     .then((response) => (response.ok ? response.json() : null))

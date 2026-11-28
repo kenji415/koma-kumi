@@ -316,6 +316,15 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "保存していませんがよいですか？" in page
     assert "保存中なので待ってください" in page
     assert 'personClass += " attr-pending"' not in page
+    assert 'id="timetable-copy"' in page
+    assert "時間割コピー" in page
+    assert "teacherTimetableSheetRows" in page
+    assert "!isGroupLesson(row)" in page
+    assert "sheetPersonName" in page
+    assert "sheetLessonMode" in page
+    assert "sheetLessonCampus" in page
+    assert "copyTeacherTimetableSheet" in page
+    assert 'return "OL"' in page
     assert "studentAttrsFor" in page
     assert "attrsComplete" in page
     assert "survey-pending" in page
