@@ -85,6 +85,13 @@ def timetable_for(spec: dict) -> Path | None:
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        # 削除・移動後に古いカレンダーHTMLがブラウザキャッシュから復活しないようにする
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        super().end_headers()
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/plans":
@@ -92,10 +99,14 @@ class Handler(SimpleHTTPRequestHandler):
             self._json(200, body)
             return
         if path == "/attrs":
+            # pull_survey 後にサーバーを再起動しなくても属性が古いまま残らないようにする
+            reload_survey()
             body = json.dumps({"studentAttrs": attrs_payload(survey)}, ensure_ascii=False).encode("utf-8")
             self._json(200, body)
             return
         if path == "/codes":
+            # write_calendar 後も /codes が起動時アンケートのまま画面を上書きしないようにする
+            reload_survey()
             body = json.dumps(codes_payload(survey), ensure_ascii=False).encode("utf-8")
             self._json(200, body)
             return

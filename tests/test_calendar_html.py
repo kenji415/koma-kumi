@@ -183,7 +183,7 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "非常勤で希望が合致せず組み切れない不足・注記は緑" in page
     assert "(空き合致せず)" in page
     assert "no-overlap-miss" in page
-    assert ".person.attr-pending .name { color: #c62828;" in page
+    assert ".person.attr-pending .name { color: #c62828;" not in page
     assert ".person.physically-short .short-count" in page
     assert ".person .short-count { color: #c62828;" in page
     assert "非常勤と希望日時が合致せず組み切れません" in page
@@ -208,6 +208,7 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "needsStaffUnlock" in page
     assert "unlockProblem" in page
     assert "hasStaffPresenceAt" in page
+    assert "unlock-missing" in page
     assert "鍵なし非常勤のため、同校舎に鍵あけ可能な講師の在籍が必要です" in page
     assert "expandEmployeePresence" in page
     assert "employeePresenceAt" in page
@@ -314,7 +315,7 @@ def test_calendar_embeds_lesson_and_escapes_markup(tmp_path):
     assert "confirmLeaveAttrIfNeeded" in page
     assert "保存していませんがよいですか？" in page
     assert "保存中なので待ってください" in page
-    assert "attr-pending" in page
+    assert 'personClass += " attr-pending"' not in page
     assert "studentAttrsFor" in page
     assert "attrsComplete" in page
     assert "survey-pending" in page

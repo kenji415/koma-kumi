@@ -445,10 +445,7 @@ _PAGE = """<!DOCTYPE html>
   .person.on.teacher-survey-pending .name { color: #cfcfcf; }
   .person.outside-teacher .name { color: #1565c0; font-weight: 700; }
   .person.on.outside-teacher .name { color: #90caf9; }
-  /* 属性未完了は生徒名を赤字（－コマ数の色とは役割分担） */
-  .person.attr-pending .name { color: #c62828; font-weight: 700; }
-  .person.on.attr-pending .name { color: #ffcdd2; }
-  /* 非常勤で希望が合致せず組み切れない不足・注記は緑（名前の属性未入力赤字とは別） */
+  /* 非常勤で希望が合致せず組み切れない不足・注記は緑 */
   .person .no-overlap-miss {
     color: #2e7d32;
     font-size: 10px;
@@ -743,6 +740,14 @@ _PAGE = """<!DOCTYPE html>
     right: 4px;
     top: 2px;
     font-size: 10px;
+  }
+  .card.unlock-missing::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: rgba(198, 40, 40, 0.18);
+    pointer-events: none;
+    border-radius: inherit;
   }
   .card.picked { outline: 2px solid var(--accent); outline-offset: 1px; }
   .date .tag.picked { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -2279,7 +2284,6 @@ function renderPeople() {
     const physicallyShort =
       state.mode === "student" && studentPhysicallyUnfinishableAny(name);
     if (state.mode === "student" && SURVEY_PENDING_STUDENTS.has(name)) personClass += " survey-pending";
-    else if (state.mode === "student" && !attrsComplete(name)) personClass += " attr-pending";
     if (state.mode === "teacher" && SURVEY_PENDING_TEACHERS.has(name)) personClass += " teacher-survey-pending";
     if (physicallyShort) personClass += " physically-short";
     else if (state.mode === "student" && studentShortIsUrgent(name, shortBy)) personClass += " short-lessons";
@@ -4138,6 +4142,11 @@ function fillCell(cell, items) {
     if (canFillSlot(item)) card.classList.add("can-fill");
     if (canDeleteTarget(item)) card.classList.add("can-delete");
     if (lessonLocked(item)) card.classList.add("locked");
+    const unlockNote = unlockProblem(item, item.date, item.period);
+    if (unlockNote) {
+      card.classList.add("unlock-missing");
+      card.title = unlockNote;
+    }
     if (!group) {
       const who = state.mode === "teacher" ? item.student : item.teacher;
       if (who) {
@@ -6372,6 +6381,15 @@ document.getElementById("attr-open").addEventListener("click", (event) => {
   event.stopPropagation();
   const target = attrTargetStudent();
   if (!target) return;
+  if (attrPanelOpen() && attrStudent === target) {
+    if (attrSaving) {
+      window.alert("保存中なので待ってください");
+      return;
+    }
+    if (attrFormDirty() && !window.confirm("保存していませんがよいですか？")) return;
+    closeAttrPanel();
+    return;
+  }
   openAttrPanel(target);
 });
 document.getElementById("attr-panel").addEventListener("click", (event) => event.stopPropagation());
